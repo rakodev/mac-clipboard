@@ -46,7 +46,7 @@ class PermissionManager: ObservableObject {
     /// changes it. In practice this is a Debug build run straight from Xcode; `./run.sh` signs
     /// with the persistent dev certificate precisely so that its copy is not in this state.
     /// Advice differs: there is nothing to enable or repair, the copy is simply the wrong one.
-    var cannotHoldGrant: Bool { BuildInfo.isDevBuild && AppInstallation.isAdHocSigned }
+    let cannotHoldGrant: Bool
 
     @Published private(set) var isRepairing: Bool = false
     @Published private(set) var repairFailureMessage: String?
@@ -61,9 +61,18 @@ class PermissionManager: ObservableObject {
     private static let copyScanInterval: TimeInterval = 30
 
     init() {
+        cannotHoldGrant = BuildInfo.isDevBuild && AppInstallation.isAdHocSigned
         checkPermission()
         startPeriodicCheck()
     }
+
+    #if DEBUG
+    /// Fixed for previews and snapshots: no check and no timer, but real banner actions, so no `#Preview` shows the banner.
+    init(granted: Bool) {
+        cannotHoldGrant = false
+        isAccessibilityGranted = granted
+    }
+    #endif
 
     deinit {
         timer?.invalidate()
@@ -168,20 +177,6 @@ class PermissionManager: ObservableObject {
     func refreshPermission() {
         lastCopyScan = nil
         checkPermission()
-    }
-
-    /// Request accessibility permission with prompt
-    func requestPermission() {
-        Logging.debug("[PermissionManager] Requesting accessibility permission")
-        let options: NSDictionary = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true]
-        let result = AXIsProcessTrustedWithOptions(options)
-
-        // Check again after prompt
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            self.checkPermission()
-        }
-
-        Logging.debug("[PermissionManager] Permission request result: \(result)")
     }
 
     /// Force a complete permission reset - shows system prompt

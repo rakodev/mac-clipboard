@@ -106,7 +106,7 @@ A release never publishes anything it has not built and validated. It runs in th
   here: choose Always Allow (see [Updates (Sparkle)](#updates-sparkle)).
 - The version is `X.Y.Z`, newer than the latest tag, and neither its tag nor a GitHub release for it
   exists yet.
-- The tests pass (`xcodebuild test -project MacClipboard.xcodeproj -scheme MacClipboard -destination 'platform=macOS'`).
+- The tests pass (`make test`).
 
 **2. Build and validate.** The version bump (`MARKETING_VERSION`, and `CURRENT_PROJECT_VERSION` one
 above the highest in the project) is written to `project.pbxproj` in the working tree only. Then the
@@ -272,7 +272,8 @@ With proper signing and notarization:
 Users will still need to grant:
 
 - **Accessibility permissions** (System Settings → Privacy & Security → Accessibility)
-  - Required for the global keyboard shortcut
+  - Required for auto-paste, the `Cmd+V` the app presses in the app the user came from; the global
+    keyboard shortcut needs no permission
 
 ## Troubleshooting
 

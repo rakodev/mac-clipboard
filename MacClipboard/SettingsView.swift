@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
-    @ObservedObject private var preferences = UserPreferencesManager.shared
+    @ObservedObject private var preferences: UserPreferencesManager
     @StateObject private var installation = InstallationHealth()
     @State private var exportState: ExportState = .idle
     @State private var purgeSummary: PersistenceManager.SavedHistorySummary?
@@ -50,329 +50,45 @@ struct SettingsView: View {
     init(
         clipboardMonitor: ClipboardMonitor? = nil,
         menuBarController: MenuBarController? = nil,
+        preferences: UserPreferencesManager = .shared,
         onDismiss: @escaping () -> Void = {}
     ) {
         self.clipboardMonitor = clipboardMonitor
         self.menuBarController = menuBarController
+        self.preferences = preferences
         self.onDismiss = onDismiss
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    // General Settings
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("General")
-                            .font(.headline)
-
-                        Toggle("Launch at login", isOn: $preferences.autoStartEnabled)
-
-                        // Both appearances work everywhere already, because every colour in the app
-                        // is a semantic one. This is here for the one thing that needs a preference:
-                        // keeping the popover dark on a Mac that is light, or the reverse.
-                        VStack(alignment: .leading, spacing: 4) {
-                            Picker("Appearance:", selection: $preferences.appearance) {
-                                ForEach(AppearancePreference.allCases) { option in
-                                    Text(option.label).tag(option)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(maxWidth: 320)
-
-                            Text("System follows your Mac's Light or Dark setting and changes with it. Light or Dark keeps MacClipboard's clipboard popover, settings and menus that way whatever your Mac is set to. The menu bar icon always follows the menu bar.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Divider()
-
-                    // Clipboard History Settings
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Clipboard History")
-                            .font(.headline)
-
-                        HStack {
-                            Text("Max items:")
-                                .frame(width: 80, alignment: .leading)
-
-                            Slider(
-                                value: Binding(
-                                    get: { Double(preferences.maxClipboardItems) },
-                                    set: { preferences.maxClipboardItems = Int($0) }
-                                ),
-                                in: Double(UserPreferencesManager.minClipboardItems)...Double(UserPreferencesManager.maxClipboardItems),
-                                step: 10
-                            )
-
-                            Text("\(preferences.maxClipboardItems)")
-                                .frame(width: 40, alignment: .trailing)
-                                .monospacedDigit()
-                        }
-                    }
-
-                    Divider()
-
-                    // Persistence Settings
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Persistence")
-                            .font(.headline)
-
-                        // One toggle decides whether the history is written at all, the next
-                        // decides whether what was written survives a quit. Stacked bare they
-                        // read as two ways of saying the same thing, so each carries its own
-                        // caption, tight against it, rather than one paragraph under the pair.
-                        VStack(alignment: .leading, spacing: 4) {
-                            Toggle("Save clipboard history", isOn: $preferences.persistenceEnabled)
-                                .onChange(of: preferences.persistenceEnabled) { enabled in
-                                    purgeMessage = nil
-                                    guard !enabled else { return }
-                                    offerToDeleteSavedHistory()
-                                }
-
-                            Text("Writes what you copy to disk, so your history is still there the next time you launch MacClipboard. With this off, only what you copy in the current session is kept, and nothing new is written to disk.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-
-                        // Deliberately not disabled while saving is off. Switching saving off
-                        // deletes nothing on its own, so a store the user declined to purge is
-                        // exactly the case where this still has work to do at the next quit.
-                        VStack(alignment: .leading, spacing: 4) {
-                            Toggle("Clear history when MacClipboard quits", isOn: $preferences.clearHistoryOnQuit)
-
-                            Text("Saves your history as usual while you work, then deletes it when you quit, including a quit from a logout or an update. Favorites are kept, as they are by Clear History. A force quit or a power cut leaves the history on disk, because nothing gets to run at that point.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-
-                        if let purgeMessage {
-                            Text(purgeMessage)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Toggle("Save images to disk", isOn: $preferences.saveImages)
-                                .disabled(!preferences.persistenceEnabled)
-
-                            Text("With this off, new images are kept in memory only, the newest \(ClipboardMonitor.maxLoadedImages), until MacClipboard quits. Images saved earlier stay saved.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-
-                        HStack {
-                            Text("Storage:")
-                                .frame(width: 80, alignment: .leading)
-
-                            Slider(
-                                value: Binding(
-                                    get: { Double(preferences.maxStorageSize) },
-                                    set: { preferences.maxStorageSize = Int($0) }
-                                ),
-                                in: Double(UserPreferencesManager.minStorageSize)...Double(UserPreferencesManager.maxStorageSize),
-                                step: 100
-                            )
-                            .disabled(!preferences.persistenceEnabled)
-
-                            Text(formatStorageSize(preferences.maxStorageSize))
-                                .frame(width: 50, alignment: .trailing)
-                                .monospacedDigit()
-                        }
-
-                        HStack {
-                            Text("Keep for:")
-                                .frame(width: 80, alignment: .leading)
-
-                            Slider(
-                                value: Binding(
-                                    get: { Double(preferences.persistenceDays) },
-                                    set: { preferences.persistenceDays = Int($0) }
-                                ),
-                                in: 1...365,
-                                step: 1
-                            )
-                            .disabled(!preferences.persistenceEnabled)
-
-                            Text("\(preferences.persistenceDays) days")
-                                .frame(width: 70, alignment: .trailing)
-                                .monospacedDigit()
-                        }
-
-                        HStack {
-                            Text("Keep images:")
-                                .frame(width: 80, alignment: .leading)
-
-                            Slider(
-                                value: Binding(
-                                    get: { Double(preferences.imagePersistenceDays) },
-                                    set: { preferences.imagePersistenceDays = Int($0) }
-                                ),
-                                in: 1...365,
-                                step: 1
-                            )
-                            .disabled(!preferences.persistenceEnabled)
-
-                            Text("\(preferences.imagePersistenceDays) days")
-                                .frame(width: 70, alignment: .trailing)
-                                .monospacedDigit()
-                        }
-
-                        Text("Images are given a shorter life than text because they take almost all the space: a thousand text clips take under a megabyte, while a hundred screenshots can take a gigabyte. Favorites are kept indefinitely, whatever their type.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        HStack(spacing: 8) {
-                            Button("Export Favorites…") {
-                                exportFavorites()
-                            }
-                            .disabled(exportState == .working)
-
-                            if exportState == .working {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
-
-                            if let message = exportState.message {
-                                Text(message)
-                                    .font(.caption)
-                                    .foregroundColor(exportState.isFailure ? .red : .secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    // Privacy Settings
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Privacy")
-                            .font(.headline)
-
-                        Toggle("Never save clips marked confidential by the source app", isOn: $preferences.skipConcealedClips)
-
-                        Text("Password managers mark what you copy as confidential to say it should not be recorded. With this on, those clips are not added to history and never written to disk from now on. They are gone rather than hidden, so a password you meant to keep for a minute is not there either. Clips already in your history stay until you delete them.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        ExcludedAppsSection(preferences: preferences)
-
-                        Divider()
-
-                        Toggle("Auto-hide sensitive content", isOn: $preferences.autoDetectSensitiveData)
-
-                        Text("Automatically detect and hide API keys, tokens, and other sensitive data with known formats. Hidden items are still saved, and Cmd+V reveals them.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        Toggle("Auto-hide password-like strings", isOn: $preferences.autoHidePasswordLikeStrings)
-
-                        Text("Hide text that looks like a password (8-64 chars with mixed case, numbers, and symbols). May have false positives.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        Text("Note: Auto-detection may not catch all sensitive data or could flag non-sensitive content. You can manually toggle items as sensitive (⌘ H).")
-                            .font(.caption)
-                            .foregroundColor(.orange)
-                            .padding(.top, 4)
-                    }
-
-                    Divider()
-
-                    // Shortcuts Settings
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Shortcuts")
-                            .font(.headline)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Toggle("Global hotkey", isOn: $preferences.hotKeyEnabled)
-
-                            GlobalHotkeyRecorder(
-                                preferences: preferences,
-                                menuBarController: menuBarController
-                            )
-                            .disabled(!preferences.hotKeyEnabled)
-
-                            Text("Opens MacClipboard from whatever app you are in. ⌘ ⇧ V is also \"Paste and Match Style\" in a lot of apps, so change it here if the two collide.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-
-                            if BuildInfo.isDevBuild {
-                                Text("This is a dev build, so it keeps its own shortcut and its own default. An installed release copy is unaffected by what you set here.")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-
-                        Toggle("In-app shortcuts", isOn: $preferences.shortcutsEnabled)
-
-                        if preferences.shortcutsEnabled {
-                            HStack(spacing: 16) {
-                                ShortcutHint(keys: "⌘ D", label: "Favorite")
-                                ShortcutHint(keys: "⌘ H", label: "Sensitive")
-                                ShortcutHint(keys: "⌘ F", label: "Filter")
-                            }
-                            HStack(spacing: 16) {
-                                ShortcutHint(keys: "⌘ N", label: "Note")
-                                ShortcutHint(keys: "⌘ V", label: "Reveal")
-                                ShortcutHint(keys: "⌘ Z", label: "Preview")
-                            }
-                            HStack(spacing: 16) {
-                                ShortcutHint(keys: "⌘ ⌫", label: "Delete")
-                                ShortcutHint(keys: "⌘+Click", label: "Multi-select")
-                            }
-                        }
-                    }
-
-                    if installation.hasIssue {
-                        Divider()
+        VStack(spacing: 0) {
+            Form {
+                generalSection
+                historySection
+                persistenceSection
+                privacySection
+                shortcutsSection
+                if installation.hasIssue {
+                    Section {
                         InstallationHealthSection(installation: installation)
+                    } header: {
+                        Label {
+                            Text("Installation")
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(.orange)
+                        }
                     }
                 }
             }
+            .formStyle(.grouped)
 
             Divider()
 
-            // Footer
-            HStack {
-                Text("MacClipboard v\(appVersion)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
-                // Names the running build. Two copies can run side by side (an installed
-                // release plus a dev build), and they are otherwise indistinguishable.
-                BuildChannelBadge()
-
-                Text("·")
-                    .foregroundColor(.secondary)
-
-                Button("GitHub") {
-                    if let url = URL(string: "https://github.com/rakodev/mac-clipboard") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-                .buttonStyle(.link)
-                .font(.caption)
-
-                Spacer()
-
-                Button("Reset") {
-                    preferences.resetToDefaults()
-                }
-                .buttonStyle(.borderless)
-                .help("Resets the hotkey, shortcuts, previews and appearance. What is recorded and kept, and launch at login, stay as you set them.")
-
-                Button("Done") {
-                    onDismiss()
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-            }
+            footer
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
         }
-        .padding(20)
-        .frame(width: 500, height: 480)
+        .frame(minWidth: 460, idealWidth: 520, maxWidth: .infinity, minHeight: 420, idealHeight: 640, maxHeight: .infinity)
         .background(Color(NSColor.windowBackgroundColor))
         .onAppear { installation.refresh() }
         .alert(
@@ -399,6 +115,291 @@ struct SettingsView: View {
 
     private var appVersion: String {
         BuildInfo.versionString
+    }
+
+    // MARK: - Sections
+
+    private var generalSection: some View {
+        Section {
+            Toggle("Launch at login", isOn: $preferences.autoStartEnabled)
+
+            // Both appearances work everywhere already, because every colour in the app
+            // is a semantic one. This is here for the one thing that needs a preference:
+            // keeping the popover dark on a Mac that is light, or the reverse.
+            Picker("Appearance", selection: $preferences.appearance) {
+                ForEach(AppearancePreference.allCases) { option in
+                    Text(option.label).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+        } header: {
+            sectionHeader("General", systemImage: "gearshape")
+        } footer: {
+            caption("System follows your Mac's Light or Dark setting and changes with it. Light or Dark keeps MacClipboard's clipboard popover, settings and menus that way whatever your Mac is set to. The menu bar icon always follows the menu bar.")
+        }
+    }
+
+    private var historySection: some View {
+        Section {
+            LabeledContent("Max items") {
+                HStack {
+                    Slider(
+                        value: Binding(
+                            get: { Double(preferences.maxClipboardItems) },
+                            set: { preferences.maxClipboardItems = Int($0) }
+                        ),
+                        in: Double(UserPreferencesManager.minClipboardItems)...Double(UserPreferencesManager.maxClipboardItems),
+                        step: 10
+                    )
+
+                    Text("\(preferences.maxClipboardItems)")
+                        .frame(width: 70, alignment: .trailing)
+                        .monospacedDigit()
+                }
+            }
+        } header: {
+            sectionHeader("Clipboard History", systemImage: "clock.arrow.circlepath")
+        }
+    }
+
+    private var persistenceSection: some View {
+        Section {
+            // One toggle decides whether the history is written at all, the next
+            // decides whether what was written survives a quit. Stacked bare they
+            // read as two ways of saying the same thing, so each carries its own
+            // caption, tight against it, rather than one paragraph under the pair.
+            Toggle(isOn: $preferences.persistenceEnabled) {
+                titled("Save clipboard history", caption: "Writes what you copy to disk, so your history is still there the next time you launch MacClipboard. With this off, only what you copy in the current session is kept, and nothing new is written to disk.")
+            }
+            .onChange(of: preferences.persistenceEnabled) { enabled in
+                purgeMessage = nil
+                guard !enabled else { return }
+                offerToDeleteSavedHistory()
+            }
+
+            // Deliberately not disabled while saving is off. Switching saving off
+            // deletes nothing on its own, so a store the user declined to purge is
+            // exactly the case where this still has work to do at the next quit.
+            Toggle(isOn: $preferences.clearHistoryOnQuit) {
+                titled("Clear history when MacClipboard quits", caption: "Saves your history as usual while you work, then deletes it when you quit, including a quit from a logout or an update. Favorites are kept, as they are by Clear History. A force quit or a power cut leaves the history on disk, because nothing gets to run at that point.")
+            }
+
+            if let purgeMessage {
+                Text(purgeMessage)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Toggle(isOn: $preferences.saveImages) {
+                titled("Save images to disk", caption: "With this off, new images are kept in memory only, the newest \(ClipboardMonitor.maxLoadedImages), until MacClipboard quits. Images saved earlier stay saved.")
+            }
+            .disabled(!preferences.persistenceEnabled)
+
+            LabeledContent("Storage") {
+                HStack {
+                    Slider(
+                        value: Binding(
+                            get: { Double(preferences.maxStorageSize) },
+                            set: { preferences.maxStorageSize = Int($0) }
+                        ),
+                        // From 0 so the stops land on 1 GB and 10 GB; the preference turns the first into its 10 MB minimum.
+                        in: 0...Double(UserPreferencesManager.maxStorageSize),
+                        step: 100
+                    )
+
+                    Text(formatStorageSize(preferences.maxStorageSize))
+                        .frame(width: 70, alignment: .trailing)
+                        .monospacedDigit()
+                }
+            }
+            .disabled(!preferences.persistenceEnabled)
+
+            LabeledContent("Keep for") {
+                HStack {
+                    Slider(
+                        value: Binding(
+                            get: { Double(preferences.persistenceDays) },
+                            set: { preferences.persistenceDays = Int($0) }
+                        ),
+                        in: 1...365,
+                        step: 1
+                    )
+
+                    Text("\(preferences.persistenceDays) days")
+                        .frame(width: 70, alignment: .trailing)
+                        .monospacedDigit()
+                }
+            }
+            .disabled(!preferences.persistenceEnabled)
+
+            LabeledContent("Keep images") {
+                HStack {
+                    Slider(
+                        value: Binding(
+                            get: { Double(preferences.imagePersistenceDays) },
+                            set: { preferences.imagePersistenceDays = Int($0) }
+                        ),
+                        in: 1...365,
+                        step: 1
+                    )
+
+                    Text("\(preferences.imagePersistenceDays) days")
+                        .frame(width: 70, alignment: .trailing)
+                        .monospacedDigit()
+                }
+            }
+            .disabled(!preferences.persistenceEnabled)
+
+            HStack(spacing: 8) {
+                Button("Export Favorites…") {
+                    exportFavorites()
+                }
+                .disabled(exportState == .working)
+
+                if exportState == .working {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                if let message = exportState.message {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundColor(exportState.isFailure ? .red : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } header: {
+            sectionHeader("Persistence", systemImage: "externaldrive")
+        } footer: {
+            caption("Images are given a shorter life than text because they take almost all the space: a thousand text clips take under a megabyte, while a hundred screenshots can take a gigabyte. Favorites are kept indefinitely, whatever their type.")
+        }
+    }
+
+    private var privacySection: some View {
+        Section {
+            Toggle(isOn: $preferences.skipConcealedClips) {
+                titled("Never save clips marked confidential by the source app", caption: "Password managers mark what you copy as confidential to say it should not be recorded. With this on, those clips are not added to history and never written to disk from now on. They are gone rather than hidden, so a password you meant to keep for a minute is not there either. Clips already in your history stay until you delete them.")
+            }
+
+            ExcludedAppsSection(preferences: preferences)
+
+            Toggle(isOn: $preferences.autoDetectSensitiveData) {
+                titled("Auto-hide sensitive content", caption: "Automatically detect and hide API keys, tokens, and other sensitive data with known formats. Hidden items are still saved, and Cmd+V reveals them.")
+            }
+
+            Toggle(isOn: $preferences.autoHidePasswordLikeStrings) {
+                titled("Auto-hide password-like strings", caption: "Hide text that looks like a password (8-64 chars with mixed case, numbers, and symbols). May have false positives.")
+            }
+        } header: {
+            sectionHeader("Privacy", systemImage: "hand.raised")
+        } footer: {
+            Text("Note: Auto-detection may not catch all sensitive data or could flag non-sensitive content. You can manually toggle items as sensitive (⌘ H).")
+                .font(.caption)
+                .foregroundColor(.orange)
+        }
+    }
+
+    private var shortcutsSection: some View {
+        Section {
+            Toggle(isOn: $preferences.hotKeyEnabled) {
+                titled("Global hotkey", caption: "Opens MacClipboard from whatever app you are in. ⌘ ⇧ V is also \"Paste and Match Style\" in a lot of apps, so change it here if the two collide.")
+            }
+
+            GlobalHotkeyRecorder(
+                preferences: preferences,
+                menuBarController: menuBarController
+            )
+            .disabled(!preferences.hotKeyEnabled)
+
+            Toggle("In-app shortcuts", isOn: $preferences.shortcutsEnabled)
+
+            if preferences.shortcutsEnabled {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 16) {
+                        ShortcutHint(keys: "⌘ D", label: "Favorite")
+                        ShortcutHint(keys: "⌘ H", label: "Sensitive")
+                        ShortcutHint(keys: "⌘ F", label: "Filter")
+                    }
+                    HStack(spacing: 16) {
+                        ShortcutHint(keys: "⌘ N", label: "Note")
+                        ShortcutHint(keys: "⌘ V", label: "Reveal")
+                        ShortcutHint(keys: "⌘ Z", label: "Preview")
+                    }
+                    HStack(spacing: 16) {
+                        ShortcutHint(keys: "⌘ ⌫", label: "Delete")
+                        ShortcutHint(keys: "⌘+Click", label: "Multi-select")
+                    }
+                }
+            }
+        } header: {
+            sectionHeader("Shortcuts", systemImage: "keyboard")
+        } footer: {
+            if BuildInfo.isDevBuild {
+                caption("This is a dev build, so it keeps its own shortcut and its own default. An installed release copy is unaffected by what you set here.")
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack {
+            Text("MacClipboard v\(appVersion)")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            // Names the running build. Two copies can run side by side (an installed
+            // release plus a dev build), and they are otherwise indistinguishable.
+            BuildChannelBadge()
+
+            Text("·")
+                .foregroundColor(.secondary)
+
+            Button("GitHub") {
+                if let url = URL(string: "https://github.com/rakodev/mac-clipboard") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+
+            Spacer()
+
+            Button("Reset") {
+                preferences.resetToDefaults()
+            }
+            .buttonStyle(.borderless)
+            .help("Resets the hotkey, shortcuts, previews and appearance. What is recorded and kept, and launch at login, stay as you set them.")
+
+            Button("Done") {
+                onDismiss()
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    private func sectionHeader(_ title: LocalizedStringKey, systemImage: String) -> some View {
+        Label {
+            Text(title)
+        } icon: {
+            Image(systemName: systemImage)
+                .foregroundStyle(Color.accentColor)
+        }
+    }
+
+    /// A row's title with its explanation tight under it.
+    private func titled(_ title: LocalizedStringKey, caption text: LocalizedStringKey) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+            caption(text)
+        }
+    }
+
+    private func caption(_ text: LocalizedStringKey) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: - Deleting What Saving Off Leaves Behind
@@ -691,13 +692,6 @@ struct InstallationHealthSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundColor(.orange)
-                Text("Installation")
-                    .font(.headline)
-            }
-
             if let problem = installation.locationProblem {
                 Text(AppInstallation.description(of: problem))
                     .font(.caption)
@@ -959,6 +953,9 @@ struct ShortcutHint: View {
     }
 }
 
+#if DEBUG
 #Preview {
-    SettingsView(onDismiss: {})
+    let fixture = PreviewFixtures.make()
+    return SettingsView(clipboardMonitor: fixture.monitor, preferences: fixture.preferences)
 }
+#endif

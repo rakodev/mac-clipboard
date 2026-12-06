@@ -66,6 +66,28 @@ final class GlobalHotkeyShortcutTests: XCTestCase {
         }
     }
 
+    // MARK: - Pasting
+
+    /// A key code is a position: ⌘ with the US V key is ⌘K on Dvorak, so the paste asks the layout.
+    func testThePasteKeyIsWhereverTheLayoutPutsV() {
+        let dvorak: [UInt32: String] = [9: "K", 47: "V"]
+        XCTAssertEqual(GlobalHotkeyKey.keyCode(typing: "v") { dvorak[$0] }, 47)
+
+        // "Dvorak - QWERTY ⌘" is QWERTY while ⌘ is held, which is how the paste asks.
+        let qwertyUnderCommand: [UInt32: String] = [9: "V", 47: "."]
+        XCTAssertEqual(GlobalHotkeyKey.keyCode(typing: "v") { qwertyUnderCommand[$0] }, 9)
+
+        XCTAssertNil(GlobalHotkeyKey.keyCode(typing: "v") { _ in "Ж" }, "no V at all: the paste falls back to key 9")
+    }
+
+    /// ⌘V goes to whatever is in front, so an app that comes back after the deadline gets no paste.
+    func testThePasteWaitsForItsAppUntilTheDeadlineAndNoLonger() {
+        XCTAssertEqual(MenuBarController.pasteStep(targetIsActive: false, elapsed: 0.3), .wait)
+        XCTAssertEqual(MenuBarController.pasteStep(targetIsActive: true, elapsed: 1.9), .paste)
+        XCTAssertEqual(MenuBarController.pasteStep(targetIsActive: true, elapsed: 2.05), .giveUp)
+        XCTAssertEqual(MenuBarController.pasteStep(targetIsActive: false, elapsed: 2.05), .giveUp)
+    }
+
     // MARK: - Validation
 
     func testACombinationWithoutCommandControlOrOptionIsRefused() {
@@ -119,21 +141,15 @@ final class GlobalHotkeyShortcutTests: XCTestCase {
 /// The stored half. A hotkey nobody can reach is a support request rather than a bug report, so
 /// what comes back from disk matters as much as what goes to it.
 final class GlobalHotkeyPreferenceTests: XCTestCase {
-    private var suiteName: String!
     private var defaults: UserDefaults!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        suiteName = "MacClipboardTests-\(UUID().uuidString)"
-        defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults = try makeTestDefaults()
     }
 
     override func tearDownWithError() throws {
         defaults = nil
-        if let suiteName {
-            UserDefaults.standard.removePersistentDomain(forName: suiteName)
-        }
-        suiteName = nil
         try super.tearDownWithError()
     }
 

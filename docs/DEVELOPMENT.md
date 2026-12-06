@@ -26,6 +26,7 @@ cd mac-clipboard
 ```bash
 make build     # Release build with DMG/ZIP
 make dev       # Fast debug build only
+make test      # Run the tests (their stores live in temporary folders)
 make run       # Build, sign with dev cert, and run (recommended)
 make release   # Build, sign, notarize, and create GitHub release
 make clean     # Clean build artifacts
@@ -35,7 +36,7 @@ Before creating a distribution build, run the [release smoke-test checklist](REL
 
 ## Development Signing Setup
 
-macOS requires accessibility permissions for the global hotkey and auto-paste features. During development, each rebuild normally creates a new code signature, which invalidates the permission and forces you to re-grant it.
+macOS requires accessibility permissions for auto-paste, the synthetic `Cmd+V`; the global hotkey, registered with `RegisterEventHotKey`, needs none. During development, each rebuild normally creates a new code signature, which invalidates the permission and forces you to re-grant it.
 
 To avoid this, we use a self-signed certificate that provides a consistent signature across builds.
 
@@ -87,29 +88,192 @@ open MacClipboard.xcodeproj
 # Press ⌘+R to build and run
 ```
 
+## Builds, Copies and Upgrades
+
+### Dev and Release Builds Side by Side
+
+`run.sh` builds a dev copy that is meant to run alongside an installed release copy, so the two
+must never collide. `BuildInfo.isDevBuild` is the single check; everything derived from it:
+
+| Concern | Release | Dev |
+|---------|---------|-----|
+| Bundle id | `com.macclipboard.app` (Release config) | `com.macclipboard.app.dev`, set by `run.sh`; the Debug config builds `.debug` |
+| Global hotkey default | `Cmd+Shift+V` | `Cmd+Shift+Opt+V` |
+| Menu bar icon | outlined clipboard | filled clipboard |
+| Core Data store | `~/Library/Application Support/MacClipboard` | `.../MacClipboard (Dev)` |
+| Settings footer | `Release` badge | `Dev` badge |
+| Display name | MacClipboard | MacClipboard Dev |
+| Install checks | on | skipped (a dev build runs from wherever it was built) |
+
+An app process hosting an XCTest bundle skips the instance takeover and the install alerts, so
+running the tests never disturbs a dev build you have open.
+
+Never change the release-side values: the bundle id and the pinned designated requirement in
+`build.sh` are what keep every user's Accessibility grant valid across upgrades, and the store
+path is where their history lives.
+
+#### Three Bundle Ids, and Why `.dev` Is Handed Out By One Script Only
+
+Only the Release configuration may ever use `com.macclipboard.app`. The other two exist because
+TCC keys a grant on bundle id *and* the code signing identity recorded with it:
+
+- `com.macclipboard.app.debug` is what the Debug configuration builds, so Xcode's Run button and
+  the test host have an id of their own.
+- `com.macclipboard.app.dev` is handed out by `run.sh` alone, with `PlistBuddy` and a re-sign with
+  the persistent dev certificate, to the copy it installs in `~/Applications`.
+
+Until 0.1.17 the Debug configuration itself carried `.dev`, so every Run and every test pass put an
+ad hoc signed binary behind that id. tccd then logged `Failed to match existing code requirement
+for subject com.macclipboard.app.dev` and the grant held by the properly signed dev copy became
+unusable, which surfaced as the popover's "Accessibility permission stopped working" banner in the
+middle of ordinary work. Never give the release or `.dev` id to a build that is not signed with
+that id's stable identity (`.debug` is the one id an ad hoc build may carry), and keep
+`PRODUCT_NAME` at `MacClipboard` so the test target's `TEST_HOST` resolves.
+
+`run.sh`'s re-sign passes `--entitlements`, for the same reason `build.sh` must: `codesign --force`
+replaces a signature wholesale, so without it the dev build runs with no entitlements at all and
+silently differs from release. The script fails if the
+apple-events entitlement is missing afterwards. Xcode's debug-only `get-task-allow` does not
+survive that re-sign, which is intended: it is not in the entitlements file, and no shipped build
+has it.
+
+A build that cannot hold a grant says so rather than sending the developer to System Settings:
+`PermissionManager.cannotHoldGrant` (dev build plus ad hoc signature) drives its own banner text,
+and `handleAccessibilityPermissions` skips the one-shot system prompt for those builds and for a
+test host.
+
+### One Copy, in Applications
+
+An Accessibility grant belongs to a single copy of the app, keyed on bundle id *and* the code
+signing requirement recorded when the grant was made. So a second copy under the same bundle id
+is refused while System Settings keeps showing the app as enabled, and extra copies also clutter
+Spotlight, poll the pasteboard twice and fight over the global hotkey. `AppInstallation` detects
+this and the app offers the fix (move into Applications, or trash the extra copies) at launch and
+under Settings > Installation.
+
+Rules that follow from it:
+
+- Never run a bare `xcodebuild -configuration Release build`. With no signing identity it ad hoc
+  signs the *release* bundle id into the shared DerivedData, which LaunchServices registers, so the
+  app then reports a duplicate install to you for a copy that is only a build leftover. Use
+  `./build.sh`, which archives into `build/DerivedDataRelease`, removes it afterwards, and finishes
+  by running `clean-dev-artifacts.sh` in report mode.
+- Never leave a built `.app` lying around in an indexed folder. `build.sh` deletes and unregisters
+  `build/export/MacClipboard.app` after packaging it (`--keep-export` opts out), and `run.sh`
+  deletes the DerivedData build product once it has copied and re-signed it into
+  `~/Applications/MacClipboard-Dev.app`. Running the tests or hitting Run in Xcode brings that
+  product back until the next `./run.sh`. It carries the `.debug` bundle id, so it cannot take the
+  dev copy's Accessibility grant away; while it carried `.dev`, it did exactly that.
+- `./scripts/clean-dev-artifacts.sh` reports stray copies; `--fix` removes them.
+- When diagnosing a permission report, read `[Install]` in the unified log first:
+  `log show --predicate 'subsystem == "com.macclipboard.app"' --last 1h | grep Install`.
+  It gives the path, the signing identity, and every duplicate that was found.
+
+### An Upgrade Replaces the Bundle Under the Running App
+
+`brew upgrade --cask` moves the old bundle aside and moves the new one into the same path without
+quitting the app. macOS then refuses that still-running process for Accessibility, because the
+code identity it recorded no longer matches the binary now at its path, so auto-paste stops
+working while System Settings still shows MacClipboard as enabled. Pinning the
+designated requirement does not help here: that keeps the grant valid for the *new* copy, not for
+a process whose bundle was swapped. Only a relaunch fixes it.
+
+Do not rely on Homebrew to quit the app first. It decides whether the app is running with a JXA
+`Application(id).running()` call (which needs Automation consent for whichever terminal ran
+`brew`) and with `launchctl list` labels, and neither reports a menu bar app started as a login
+item, so it skips quitting silently. `open -a` does not help either: with the old process alive,
+macOS activates that one instead of launching the new bundle.
+
+So the app handles it itself, and the cask backs it up:
+
+- `AppInstallation.wasReplacedInPlace()` compares the running executable's inode *and* code
+  directory hash against `launchFingerprint`. Both must differ, so an identical build copied into
+  place again does not count, and an unreadable signature mid-upgrade reads as "not yet".
+- A 5 second poll in `AppDelegate.startWatchingForInPlaceUpdate` calls
+  `relaunchAfterInPlaceUpdate()`, which starts the new copy and quits this one *only* once the
+  replacement is up. Dev builds are excluded: `run.sh` replaces them on every build and restarts
+  them itself.
+- `PermissionManager.Diagnosis.updatedInPlace` is checked before every other case. Never let this
+  case fall through to `.staleRecord`: Repair runs `tccutil reset` and would delete a grant that
+  works perfectly for the new copy.
+- The cask's `uninstall quit:` runs before `signal:`, and its `postflight` ends the old process by
+  its executable path and waits for it to exit before `open`. `postflight` comes from the *new*
+  cask, so a cask fix reaches users who are still on the old app.
+
 ## Project Structure
 
 ```
 MacClipboard/
-├── MacClipboardApp.swift      # App entry point & delegate
-├── ClipboardMonitor.swift     # Clipboard tracking & history management
-├── MenuBarController.swift    # Status item, popover, global hotkey
-├── ContentView.swift          # Main SwiftUI UI components
+├── MacClipboardApp.swift      # App entry point & AppDelegate
+├── Appearance.swift           # AppearancePreference: System/Light/Dark, and the one NSApp.appearance
+├── BuildInfo.swift            # Build channel (Dev/Release), bundle id, version
+├── GlobalHotkey.swift         # GlobalHotkeyShortcut: key code + modifiers, validation, labels
+├── ClipboardMonitor.swift     # The history: capture, merging, storage, maintenance, OCR
+├── ClipboardItem.swift        # ClipboardItem, ClipboardContentType, ClipboardImageMemo
+├── ClipboardCapturePolicy.swift   # What is recorded at all, the pause, the polling cadence
+├── SensitiveContentDetector.swift # What is hidden: the patterns and the sensitivity policy
+├── ClipboardRichText.swift    # What a clip keeps beside its text: RTF and HTML
+├── ClipboardHistoryMerger.swift   # Where a capture lands, and which row it replaces
+├── ClipboardTextEdit.swift    # A new item from an edited copy
+├── ClipboardMergedCopy.swift  # Copy Merged
+├── ClipboardTextSplit.swift   # Split
+├── MenuBarController.swift    # Status bar item, popover, global hotkey, `PopoverHost`
+├── ContentView.swift          # The popover: header, banners, list, layout, keyboard handling
+├── ClipboardFilter.swift      # Filter tabs and the filtering pass
+├── ClipboardSearchField.swift # The search field, and typing into it from the list
+├── ClipboardSelectionExtension.swift # Growing a multi-selection with ⌘ or ⇧ arrows
+├── ClipboardItemRow.swift     # A list row, its source app icon and its time label
+├── ClipboardPreviewView.swift # The preview pane
+├── ClipboardTextView.swift    # The AppKit text view of the preview and the editor
+├── ClipboardTextEditorView.swift  # The copy editor
+├── ClipboardColorSwatch.swift # The swatch for a clip that is a colour
+├── ClipboardConfirmations.swift   # Delete, Copy Merged and Split confirmations
+├── ClipboardActionStatus.swift    # The line saying what an action did to the history
+├── ClipboardEmptyStateView.swift  # An empty list
+├── ShortcutReferenceView.swift    # The keyboard shortcut reference
+├── ImageModalView.swift       # The full-size image viewer
+├── KeyEventHandler.swift      # The list's key events
+├── PreviewFixtures.swift      # Debug only: synthetic clips for `#Preview`s and `SnapshotTests`
 ├── SettingsView.swift         # Settings panel UI
-├── UserPreferences.swift      # Settings persistence (UserDefaults)
-├── PersistenceManager.swift   # Core Data clipboard storage
+├── UserPreferences.swift      # UserPreferencesManager singleton (UserDefaults)
+├── PersistenceManager.swift   # Core Data stack, save/load items, image storage
 ├── PermissionManager.swift    # Accessibility permission handling
-├── Logging.swift              # Logging utilities
-├── Assets.xcassets/           # Icons & image assets
-└── ClipboardData.xcdatamodeld # Core Data model
+├── SoftwareUpdater.swift      # Sparkle: silent daily check, install and relaunch
+├── Info.plist                 # Sparkle's SU* keys, merged into the generated plist
+├── ClipboardSource.swift      # The app a clip came from, and its display name
+├── FavoritesExport.swift      # Export Favorites: favorites.json plus images/
+├── ImageTextRecognition.swift # On-device OCR: the plan, the line ordering, the Vision request
+├── AppInstallation.swift      # Install location, duplicate copies, signing identity
+├── Logging.swift              # Debug/release logging utility
+└── ClipboardData.xcdatamodeld # Core Data model (PersistedClipboardItem entity)
 ```
+
+| Task | Files to Modify |
+|------|-----------------|
+| Add keyboard shortcut | `ContentView.swift` (`handleKeyEvent`), `ShortcutReferenceView.swift`, `MenuBarController.swift` (global) |
+| Change the global hotkey model | `GlobalHotkey.swift`, `UserPreferences.swift`, `SettingsView.swift` (`GlobalHotkeyRecorder`) |
+| Change clipboard polling | `ClipboardCapturePolicy.swift` (`ClipboardPolling`), `ClipboardMonitor.swift` |
+| Change what a clip keeps beside its text | `ClipboardRichText.swift`, `ClipboardData.xcdatamodeld`, `PersistenceManager.swift` |
+| Modify settings | `SettingsView.swift`, `UserPreferences.swift` |
+| Change the light/dark override | `Appearance.swift`, `MacClipboardApp.swift` (`startFollowingAppearancePreference`), `SettingsView.swift` |
+| Update data model | `ClipboardData.xcdatamodeld`, `PersistenceManager.swift`, `ClipboardItem.swift` |
+| Change UI layout | `ContentView.swift`, `ClipboardItemRow.swift`, `ClipboardPreviewView.swift`; check `SnapshotTests` |
+| Change the copy editor | `ClipboardTextEditorView.swift`, `ClipboardTextEdit.swift`, `MenuBarController.swift` (`ClipboardEditDraftStore`) |
+| Change Copy Merged | `ClipboardMergedCopy.swift`, `ClipboardMonitor.swift` (`copyMerged`), `ClipboardConfirmations.swift` (`ClipboardMergedCopyContent`), `ContentView.swift` (`copyMergedSelection`) |
+| Change Split | `ClipboardTextSplit.swift`, `ClipboardMonitor.swift` (`splitIntoItems`), `ClipboardConfirmations.swift` (`ClipboardTextSplitContent`), `ContentView.swift` (`splitSelectedItem`) |
+| Change the colour swatch | `ClipboardColorSwatch.swift` |
+| Change text recognition | `ImageTextRecognition.swift`, `ClipboardMonitor.swift` (`recognizeText`), `ContentView.swift` (`recognizeSelectedItemText`), `ClipboardPreviewView.swift` (`recognizeTextButton`) |
+| Change the recorded source app | `ClipboardSource.swift`, `ClipboardMonitor.swift` (`captureRead`), `ClipboardItemRow.swift` (`ClipboardSourceAppIcon`), `ClipboardPreviewView.swift` (`sourceApp`), `ContentView.swift` (`setSourceFilter`) |
+| Modify menu bar behavior | `MenuBarController.swift` |
+| Change the app icon | `scripts/make-app-icon.swift`, then re-run it; the PNGs it writes into `Assets.xcassets/AppIcon.appiconset` are checked in, and no SF Symbol may be used in an app icon |
+| Change how updates are installed | `SoftwareUpdater.swift`, `Info.plist` (`SU*` keys), `build.sh` (signing and the appcast), `DISTRIBUTION.md` |
 
 ## Technical Details
 
 ### Clipboard Monitoring
 
 `NSPasteboard` has no change notification, so polling `changeCount` is the only mechanism there is.
-`ClipboardPolling` (in `ClipboardMonitor.swift`) is the one place the cadence is written down, and
+`ClipboardPolling` (in `ClipboardCapturePolicy.swift`) is the one place the cadence is written down, and
 `startMonitoring` reads it from there rather than holding a literal.
 
 ```swift
@@ -205,12 +369,22 @@ since `clearContents()` is what increments the count.
 * **Images**: `NSImage` pasteboard objects
 * **Files**: `NSURL` pasteboard objects
 
+Two image clips are the same clip when their sizes match and so do SHA-256 digests of their
+normalized TIFF bytes. The digest covers every byte, since a sampled comparison made near-identical
+screenshots duplicates. A full-screen screenshot's TIFF is about 60 MB, and a capture is compared with
+up to ten recent images of the same size, so an item works its digest out once per image instance and
+keeps it, with its 56-pixel row thumbnail, in a `ClipboardImageMemo` shared by every copy of the item.
+A stored image that is unloaded and read back is a new instance, with a digest of its own. The
+sensitivity patterns are compiled once, for the same reason: a check runs on every capture and on
+every piece of a split. The preview keeps only the selected item's lazily loaded image of its own,
+since the history may unload that image while it is selected.
+
 ### Rich Text
 
-`ClipboardRichText` (in `ClipboardMonitor.swift`) is the whole policy, deliberately as value-level
+`ClipboardRichText` (in its own file) is the whole policy, deliberately as value-level
 code: `NSPasteboard` is shared machine state, so a test that wrote to it would put its fixtures on
 the developer's own clipboard and race the running dev build's polling. The pasteboard-facing half
-is a checklist item in `CLAUDE.md` instead.
+is a manual check in `RELEASE_SMOKE_TEST.md` instead.
 
 Decisions worth keeping, and why:
 
@@ -349,6 +523,43 @@ here. Neither is gated on `shortcutsEnabled`, for the same reason the bare arrow
 thing as each other or neither is learnable. Three sites: the key handler, the floating button's
 tooltip, and the ⌘/ reference.
 
+### Editing a Copy Never Touches the Original
+
+Clicking the preview text, `Cmd+E`, or the pencil in the preview toolbar opens a text item in an
+editor that takes over the whole popover. Saving writes a *new* item
+(`ClipboardMonitor.saveEditedText` → `ClipboardTextEdit`), so history stays a log of what was on the
+pasteboard plus copies the user made deliberately. Five things this depends on:
+
+- **Preview and editor are both `NSTextView`s** (`ClipboardTextView`, one representable in two
+  modes). A click in the preview has to become a caret at the same character in the editor, and
+  neither `Text` nor `TextEditor` can report or set a caret. Two consequences worth keeping:
+  automatic quote, dash, replacement and spelling substitutions are all switched off, because a clip
+  is data and a curly quote would change what gets pasted; and the callbacks are wired in
+  `makeNSView` as well as `updateNSView`, because a click can land before SwiftUI's first update.
+  A click only opens the editor when it leaves the selection empty
+  (`ClipboardPreviewClick.opensEditor`), so dragging, double clicking and modified clicks still
+  select text in the preview. Escape there hands the keyboard back to the list rather than editing.
+
+- **The draft lives on `MenuBarController`, not in `ContentView`.** `showPopover` rebuilds the
+  content view controller on every open, and any click outside closes the popover, so SwiftUI state
+  would lose an edit the moment the user checked something in another app.
+  `ClipboardEditDraftStore` keeps it, `ContentView.restoreEditDraftIfNeeded` picks it up on the next
+  open, and while a draft is dirty the click-outside monitor and `togglePopover` refuse to dismiss
+  the popover. Nothing is ever saved to history implicitly: the draft either gets saved by the user
+  or restored for them.
+- **The global key handler must stay out of the way.** `handleKeyEvent` returns straight into
+  `handleEditorKeyEvent` while editing. `performKeyEquivalent` reaches `KeyEventView` whatever holds
+  first responder, so without that, `Cmd+Backspace` would offer to clear the history instead of
+  deleting to the start of a line, a digit would jump the selection, and `Cmd+V` would toggle a
+  reveal instead of pasting. Escape arrives via `.onExitCommand` on the editor, because the key
+  handler sits in a sibling branch of the view tree and only sees key equivalents.
+- **First responder has to be handed back.** `KeyEventHandler.focusToken` is bumped when the editor
+  closes; nothing else gives the responder back, and arrows and Enter stay dead until it is.
+- **Masking can only be gained.** The edited text is re-run through
+  `ClipboardSensitivityPolicy.flags` and or-ed with the source's own `isSensitive`, and a masked
+  item cannot be edited at all until it is revealed. Content is never trimmed (whitespace in a clip
+  is content, unlike in a note), and favorite and note are not inherited.
+
 ### Copy Merged
 
 `Cmd+M`, or the context menu on any row, joins the multi-selection into one new text item and puts
@@ -389,7 +600,7 @@ which pauses capture and adopts the change count, so the poll does not add the c
 already the top item, and `copyMerged` still calls `copyToClipboard` on that row. Skipping it would
 leave the user with an action that appeared to do nothing, having asked for a copy.
 
-Manual checks are in the CLAUDE.md testing checklist; `MacClipboardTests/MergedCopyTests.swift`
+Manual checks are in `RELEASE_SMOKE_TEST.md`, "Checks per Area"; `MacClipboardTests/MergedCopyTests.swift`
 covers the order, the skips, the whitespace, the masking and the titles.
 
 ### Split
@@ -449,7 +660,7 @@ twice produces one row for it, not two. `ClipboardTextSplitOutcome` counts those
 status banner says how many moved, because otherwise 12 lines becoming 11 rows reads as dropped
 text.
 
-Manual checks are in the CLAUDE.md testing checklist; `MacClipboardTests/TextSplitTests.swift`
+Manual checks are in `RELEASE_SMOKE_TEST.md`, "Checks per Area"; `MacClipboardTests/TextSplitTests.swift`
 covers the line rules, the ordering, the masking, the cap and the titles.
 
 ### Reading the Text in an Image
@@ -515,7 +726,7 @@ what they have copied. The new row is selected instead, so `⏎` pastes it.
 `MacClipboardTests/ImageTextRecognitionTests.swift` covers what the action applies to, the ordering
 and grouping rules, the whitespace-only drops, what the item inherits, and the monitor's four
 outcomes over a store of its own with a stub recogniser. Vision itself is not under test there, which
-is the point of the seam; the manual checks are in the CLAUDE.md checklist.
+is the point of the seam; the manual checks are in `RELEASE_SMOKE_TEST.md`, "Checks per Area".
 
 ### Where a Clip Came From
 
@@ -534,7 +745,7 @@ is `ClipboardPolling.interval` and why it went to 0.25 s (see the polling notes 
 activation-notification history, which would be a heuristic layered on a heuristic and would make the
 failures harder to reason about rather than rarer.
 
-**One read, two answers.** `ClipboardMonitor.captureRead(for:)` returns a `CaptureRead`, the decision
+**One read, two answers.** `ClipboardMonitor.captureRead(isLaunchRead:)` returns a `CaptureRead`, the decision
 and the identifier together, off a single `NSWorkspace` call. Asking twice would let the two disagree:
 the clip kept because Slack was not excluded, then labelled Mail. The retry path
 (`attemptPendingCapture`, which exists because some apps write a clip in stages) carries the first
@@ -609,7 +820,7 @@ attribute existed loads as.
 
 ### A Clip That Is a Colour
 
-`ClipboardColorSwatch` (in `ContentView.swift`, with the other display-time value types) parses a
+`ClipboardColorSwatch` (in `ClipboardColorSwatch.swift`, with its view) parses a
 text clip that is *exactly* a colour and gives the row and the preview a swatch of it. `#3A7BD5`
 says nothing until you paste it somewhere that renders it; the swatch is the whole feature.
 
@@ -660,6 +871,40 @@ masked clip shows the lock until it is revealed, and the preview's metadata row 
 `MacClipboardTests/ColorSwatchTests.swift` covers the notations, every near miss above, the
 trimming, the length cap, the clamping, the labels and the item types.
 
+### Skipping a Clip and Masking a Clip Are Different Decisions
+
+Two policies, deliberately not merged, in `ClipboardCapturePolicy.swift` and `SensitiveContentDetector.swift`:
+
+- `ClipboardCapturePolicy` decides whether a pasteboard change is **recorded at all**. A skip means
+  the clip never reaches memory or disk, so there is nothing to reveal with Cmd+V and nothing to
+  delete. Driven by `skipConcealedClips` and `excludedBundleIdentifiers`.
+- `ClipboardSensitivityPolicy` decides how an item that **was** recorded is displayed. Driven by
+  `autoDetectSensitiveData` and `autoHidePasswordLikeStrings`.
+
+Both default to off, which is the state to keep in mind when reading the capture path: on a default
+install nothing is skipped and nothing is masked. A user can pick any combination of the four.
+
+The guard runs in `checkClipboard`, before the pasteboard is read, and its result is never queued
+for a retry. Three things it depends on:
+
+- **`changeCount` has already moved when a skip is decided**, so a skip is final rather than
+  reconsidered on the next tick.
+- **`attemptPendingCapture` re-checks the concealed type but not the app.** The retry path exists
+  because some apps write a clip in stages, so the concealed type can appear after the change count
+  moved. The frontmost app cannot be re-read the same way: by then the user may have switched apps,
+  which answers a different question. The app verdict is made once, when the change is noticed.
+- **The frontmost app is a guess, and the Settings copy says so.** One tick of
+  `ClipboardPolling.interval` after the copy at worst,
+  `NSWorkspace.shared.frontmostApplication` at detection time is a good guess at the source of a
+  clip, not a fact. Do not try to improve it with heuristics over
+  `NSWorkspace.didActivateApplicationNotification` history; the honest sentence is "clips copied
+  from these apps are not saved", with the concealed-type rule as the exact mechanism, since there
+  the source app marks the clip itself.
+
+`excludedBundleIdentifiers` stores identifiers only. Names and icons are resolved at display time in
+`ExcludedAppRow`, so an app the user has since uninstalled still reads as excluded (marked "not
+installed") instead of dropping off the list.
+
 ### Sensitive Content Detection
 
 The app can auto-detect sensitive content using two methods:
@@ -694,7 +939,51 @@ The password detection excludes common false positives:
 | Domains | `sub.example.com` |
 | Phone numbers | `+1-555-123-4567` |
 
-See `SensitiveContentDetector` in `ClipboardMonitor.swift` for implementation details.
+See `SensitiveContentDetector.swift` for implementation details.
+
+### Pausing Capture Has to Be Visible, and Has to Forget What It Missed
+
+The third reason a clip is not recorded, and the only one that is not a judgement about the clip:
+while capture is paused nothing is read from the pasteboard at all, so neither policy above ever
+runs. `ClipboardMonitor.setCapturePaused` is the single writer of `UserPreferencesManager
+.capturePaused`, on the main thread, and the state is stored so a pause survives a relaunch: someone
+who paused before a screen share and then rebooted has not silently started recording again.
+
+Three things it depends on:
+
+- **Resuming adopts the pasteboard's current change count, before the timer restarts**
+  (`ClipboardCapturePause.changeCountOnResume`). `changeCount` still holds the last clip that was
+  captured, so without this the first tick after resuming sees a different count and records the
+  very clip the user paused in order not to record, which is the whole feature undone a quarter of a
+  second later. The pending-capture retry is dropped on both edges for the same reason.
+- **The state is readable from outside the popover.** The menu bar icon becomes a clipboard with a
+  line struck through it, composed in `MenuBarController.slashed(_:)` because SF Symbols has no
+  slashed clipboard; swapping to a generic `pause` glyph would cost the user the one thing that
+  icon is for, which is knowing which icon is MacClipboard. `MenuBarController` observes
+  `$isCapturePaused` so the icon can never lag behind the state, and the tooltip and the
+  accessibility label say "capture paused" because the glyph alone cannot.
+- **The popover says it is paused rather than looking like an empty history.** A banner
+  (`capturePausedBanner`) carries a Resume button, and with no history at all the empty state says
+  "Capture is paused" instead of telling the user to copy something, which would do nothing.
+
+### A Paste Goes Back to the App It Came From
+
+Picking an item (⏎, ⇧⏎, a double click, the preview's "Paste ⏎" and "Plain ⇧⏎", the editor's ⌘⏎)
+writes it to the pasteboard with `copyToClipboard`, closes the popover, reactivates the app that was
+in front when the popover opened, and only then sends ⌘V
+(`MenuBarController.schedulePasteAfterActivation`). The keystroke goes to whatever is frontmost, so
+it waits up to 2 s for that app to be active. With no app to return to, or on the timeout, nothing
+is pasted and the item stays on the clipboard: a hidden item must never land in a window the user
+did not choose. A waiting paste keeps its own target, is dropped once another paste starts or the
+popover opens again, and checks its app once more right before the keystroke; the deadline wins over
+an app that comes back late. Copy Merged is the one action that writes the pasteboard without
+pasting.
+
+The ⌘V is the key that types V with ⌘ held on the current layout (`GlobalHotkeyKey.pasteKeyCode`). A
+key code is a position: key 9 is V on QWERTY and K on Dvorak, where the app used to receive ⌘K. The
+lookup holds ⌘ because "Dvorak - QWERTY ⌘" turns into QWERTY under ⌘, and a layout with no V at all
+falls back to key 9. Checked against the installed layouts: US, French and Russian give 9, Dvorak
+47, "Dvorak - QWERTY ⌘" 9.
 
 ### Global Hotkey
 
@@ -760,18 +1049,7 @@ banner catches a refused registration when macOS reports one, and the everyday c
 having got there first, still presents as a key that does nothing. Recording a different shortcut is
 the remedy either way, which is why the copy points at the recorder.
 
-#### Manual Checks
-
-- [ ] Recording a new combination takes effect without a relaunch, and the old one stops working
-- [ ] The combination currently registered can itself be recorded: pressing it while recording
-      writes it down instead of opening the popover
-- [ ] Escape leaves the shortcut as it was; Cancel and clicking another app both end recording, and
-      the hotkey works again afterwards
-- [ ] A key with no ⌘/⌃/⌥, and ⌘ plus one key, are both refused with a reason, and recording
-      continues rather than closing on the refusal
-- [ ] A function key on its own is accepted
-- [ ] The recorded shortcut survives a relaunch, and Reset restores the default for this build
-- [ ] The popover banner, the shortcut reference (⌘/) and Settings all name the current combination
+The manual checks are in `RELEASE_SMOKE_TEST.md`, "Checks per Area".
 
 ### Launch at Login
 
@@ -791,6 +1069,175 @@ Clipboard history persisted to `~/Library/Application Support/MacClipboard` usin
 * Favorites: Kept indefinitely
 * Images: stored too, unless "Save images to disk" is off; then a new image lives in memory only,
   the newest 15, until the app quits, and is never unloaded, since nothing could load it back
+
+### The Core Data Model
+
+**Entity: PersistedClipboardItem**
+- `id`: UUID
+- `contentType`: Int16 (0=text, 1=image, 2=files)
+- `textContent`: String (full text)
+- `displayText`: String (preview)
+- `imageData`: Binary (external storage)
+- `fileURLs`: Transformable (secure-archived array)
+- `rtfData`, `htmlData`: Binary, inline (the source app's formatting for a text item; see Rich Text)
+- `isFavorite`, `isSensitive`: Boolean
+- `note`: String (user-added)
+- `isRecognizedText`: Boolean (this text was read out of an image; see Reading the Text in an Image)
+- `sourceBundleIdentifier`: String (the app that was in front when the clip was noticed; see Where a Clip Came From)
+- `createdAt`, `updatedAt`: Date
+
+### Managed Objects Never Leave Their Context
+
+`PersistenceManager.performOnContext` runs on the background context's queue, and what it returns
+must be value types only. Handing a `PersistedClipboardItem` back and reading a property on the
+caller's thread faults the row in from the wrong thread, corrupts the context's object graph, and
+crashes the *context* queue later inside `-[NSManagedObjectContext _processRecentChanges:]`, with
+a backtrace pointing nowhere near the cause. That shipped in 0.1.16: `loadClipboardHistory` and
+`loadImageData` both did it, and `compactImageStorage`'s `refreshAllObjects()` between batches
+made it fatal on the first launch after upgrading, which is the one launch that migration runs.
+
+Convert to `ClipboardItem` (a struct), or read the bytes, inside the block. The shared scheme
+passes `-com.apple.CoreData.ConcurrencyDebug 1`, so a violation now traps in Debug at the point of
+access; keep that argument.
+
+### Images Are the Storage Cost, Not Text
+
+Measured on a real 1859-item history: 1683 text clips came to 717 KB, 176 images to 1.2 GB. Text is
+a rounding error. Two things follow, and both are load-bearing:
+
+- **Store images as PNG**, via `NSImage.clipboardStorageData`. Never go back to
+  `tiffRepresentation`: AppKit writes TIFF uncompressed, which measured about 40 times larger for
+  the same pixels. `compactImageStorage()` re-encodes a pre-existing history once per install,
+  guarded by `UserPreferencesManager.imageStorageCompacted`.
+- **Images have their own retention window**, `imagePersistenceDays` (default 30), separate from
+  `persistenceDays`. File items follow the text window on purpose: a file clip stores only its
+  paths, so it costs about as much as a line of text.
+
+Under storage pressure, `evictImagesUntilWithin(byteLimit:)` drops oldest non-favorite images
+rather than shortening the retention window. The previous behaviour halved `persistenceDays` once
+per pass, which could never reach the limit and so silently kept history at half the age the user
+asked for. `getStorageSize()` stats the store directory: do not go back to summing `imageData`
+lengths, which faults every external image file into memory once an hour.
+
+Every delete, bulk or by id, deletes objects, never an `NSBatchDeleteRequest`: a batch delete runs
+against the store, so Core Data never removes the external file behind `imageData`. The delete paths
+return the ids they removed, and `performMaintenance` drops those rows from memory too. With "Save
+images to disk" off a new image lives in memory and is never written unless it replaces a stored
+row: dropping that row for one never saved would lose a favorite at the next quit. Nothing could
+load such an image back, so it is never unloaded; past the newest `ClipboardMonitor.maxLoadedImages`
+loaded images it leaves the history instead, unless it is a favorite.
+
+### Favorites Are Permanent
+
+The empty state tells users favorites are never auto-deleted, so the code has to make that true
+rather than remember to be careful:
+
+- Every bulk delete goes through `PersistenceManager.bulkDeleteNonFavorites`, which always ands in
+  `isFavorite == NO`. Add new cleanup paths through that method, never a bare
+  `NSBatchDeleteRequest`. Age cleanup and storage pressure both run through it.
+- A favorite leaves the store only via `deleteItems(withIds:)`, which is a request for those
+  specific items, i.e. the user deleting something directly.
+- `clearAllData` (Clear History, and the popover trash button) keeps favorites, and
+  `ClipboardMonitor.clearHistory` keeps the same rows in memory so the two stay in step.
+- `addToHistory` saves the replacement row *before* deleting the row it supersedes, both on one
+  queue. The reverse order committed the delete synchronously while the save was async, so a quit
+  in between lost the item entirely. Re-copying is what happens to a favorite snippet constantly,
+  so favorites were the most exposed. Do not reintroduce a delete-then-save ordering.
+- `Settings > Persistence > Export Favorites` writes a zip (`favorites.json` plus `images/`) via
+  `FavoritesExport`, so a favorite can be recovered from outside the app. Hidden favorites are
+  included and flagged `"sensitive": true`; the save panel says so before writing.
+
+All four automatic paths are covered by `FavoriteProtectionTests`, over a store of the test's own.
+See below for why that store has to be its own.
+
+### Switching Saving Off Deletes Nothing, So the App Has to Offer
+
+`persistenceEnabled` guards `saveItemToPersistence` and `loadPersistedHistory` only. Switching it
+off stops new writes and stops loading at launch; every clip from before that moment stays on disk,
+invisible in the popover, which is the opposite of what the toggle reads as. So Settings offers to
+delete it at the moment the toggle goes off (`SettingsView.offerToDeleteSavedHistory`), and
+`clearHistoryOnQuit` answers the separate question, "keep history while I work, keep nothing
+afterwards".
+
+Four things hold it together:
+
+- **The quit clear is synchronous.** `ClipboardMonitor.clearHistoryOnQuitIfRequested` waits for
+  the store writes already queued, then calls `clearAllData()` on the caller's thread, not
+  `clearHistory()`, which is queued: the exit would abandon a dispatched delete halfway. `performOnContext` is `performAndWait`, so the rows and the external
+  image files are gone before it returns. `AppDelegate.applicationWillTerminate` is the only
+  caller, via `MenuBarController`, and it runs *before* `cleanup()`; SIGTERM reaches it because
+  `installTerminationSignalHandler` turns that into `NSApp.terminate`. Never move this into
+  `cleanup()`, which `deinit` also calls: a controller being deallocated is not a quit.
+- **Both paths go through `clearAllData`**, so favorites are spared by the one `AND` in
+  `bulkDeleteNonFavorites` rather than by a second rule that could drift from it.
+- **The offer is an offer, and it is skipped when there is nothing to take.**
+  `PersistenceManager.savedHistorySummary()` counts the clearable rows and the favorites with
+  `count(for:)` and reads the store size; `clearableCount == 0` means no alert, because a store of
+  only favorites has no question worth asking. Someone may also be switching saving off for an
+  afternoon and want their history back afterwards.
+- **The copy states the two things it cannot do.** The size is described as what the history uses,
+  never as what a delete frees: SQLite keeps its allocated pages and only the external image files
+  come back at once. And the quit clear covers an orderly quit only, so the toggle's help text says
+  a force quit or a power cut leaves the history on disk.
+
+`clearHistoryOnQuit` is deliberately *not* disabled while saving is off: a store the user declined
+to purge is exactly the case where it still has work to do.
+
+### A Test Cannot Reach the User's History
+
+`PersistenceManager` is built over a `StoreLocation`, and only `shared` holds the
+`.applicationSupport` case. Everything else names a directory (`PersistenceManager(storeLocation:
+.directory(url))`), which is what `StoreBackedTestCase` hands each test in `/tmp`. Without that
+split there was no way to test the favorite guarantees above, because every path that could delete
+a favorite ran against the developer's own clips.
+
+Two things enforce it, and both are needed:
+
+- **`PersistenceManager.shared` traps under a test host.** `ClipboardMonitor.init` defaults to it,
+  so forgetting to inject a store would otherwise be silent, and the failure would be the user's
+  history quietly losing rows rather than a red test. `BuildInfo.isHostingTests` is the check, and
+  `StoreLocationTests` asserts it still recognises a test run: if Xcode ever changes those
+  environment variables, the whole protection lapses with nothing to say so.
+- **The test host does not start the app.** `xcodebuild test` launches MacClipboard itself as the
+  host, so `applicationDidFinishLaunching` runs during every test pass, and it used to build a
+  `MenuBarController(clipboardMonitor: ClipboardMonitor())` 0.25 s in. That polled the pasteboard,
+  loaded the dev history and ran hourly maintenance against it for the length of the run. It is now
+  guarded, alongside the instance takeover and the installation alerts that already were.
+
+`UserPreferencesManager` takes a `UserDefaults` for the same reason. Preferences decide whether
+persistence runs at all, so a machine with it switched off would fail an unrelated test, and
+`imageStorageCompacted` is *written* during ordinary use: a test sharing the standard domain would
+change what the developer's own copy does at its next launch.
+
+### Preferences
+
+Settings stored in UserDefaults via `UserPreferencesManager`:
+- `maxClipboardItems`: 10-1000 (default: 200)
+- `persistenceEnabled`: Bool (default: true)
+- `saveImages`: Bool (default: true)
+- `maxStorageSize`: MB (default: 1000), enforced by evicting oldest non-favorite images
+- `persistenceDays`: 1-365 (default: 60), applies to every kind of item
+- `imagePersistenceDays`: 1-365 (default: 30), images only, shorter because they are the space
+- `hotKeyEnabled`: Bool (default: true)
+- `globalHotkey`: key code plus Carbon modifiers (default: `Cmd+Shift+V`, `Cmd+Shift+Opt+V` on a dev
+  build), recorded in Settings; an unusable stored value falls back to the default
+- `shortcutsEnabled`: Bool (default: true)
+- `autoStartEnabled`: Bool (default: true)
+- `appearance`: `system` / `light` / `dark` (default: `system`), stored as the raw string and applied
+  as one `NSApp.appearance` by `AppDelegate`. `.system` assigns `nil`, which is how AppKit says
+  "follow the Mac". The menu bar icon is untouched: AppKit pins the status bar's window to the menu
+  bar's appearance, so a forced dark app cannot put a white glyph on a light menu bar
+- `autoDetectSensitiveData`: Bool (default: false), masks recognisable secrets
+- `autoHidePasswordLikeStrings`: Bool (default: false), masks high-entropy strings
+- `skipConcealedClips`: Bool (default: false), drops clips the source app marked confidential
+- `excludedBundleIdentifiers`: [String] (default: empty), apps whose clips are never recorded
+- `capturePaused`: Bool (default: false), capture switched off by the user until they switch it
+  back on; written only by `ClipboardMonitor.setCapturePaused`
+- `clearHistoryOnQuit`: Bool (default: false), the saved history is deleted on an orderly quit
+
+`resetToDefaults()` restores only how the app looks and is driven: the hotkey, shortcuts, previews
+and appearance. What is recorded, kept and sent, and launch at login, stay as the user set them.
+`ResetToDefaultsTests` pins both lists.
 
 ### Privacy and Network Boundaries
 
@@ -924,30 +1371,21 @@ PRs welcome for:
 
 ## Testing
 
-### Manual Testing Checklist
+`make test` runs the suite; every store it opens lives in a temporary folder, so it is safe beside
+a running dev copy. The manual checks are in [RELEASE_SMOKE_TEST.md](RELEASE_SMOKE_TEST.md): the
+release checks, and "Checks per Area" for after changing one area.
 
-- [ ] Clipboard monitoring captures text, images, files
-- [ ] Global hotkey `Cmd+Shift+V` works from any app, and a recorded replacement works immediately
-- [ ] Favorites persist after app restart
-- [ ] Notes persist after app restart
-- [ ] Notes are searchable
-- [ ] Settings are saved correctly
-- [ ] Multi-select deletion works
-- [ ] Search filters items correctly (content and notes)
-- [ ] Image preview opens with `Cmd+Z`
-- [ ] `Cmd+N` focuses note field
-- [ ] `Cmd+Backspace` shows delete confirmation
-- [ ] `Cmd+H` toggles sensitive mode on items
-- [ ] `Cmd+V` temporarily reveals sensitive content
-- [ ] Sensitive reveal auto-hides when switching items or closing popover
-
-### Permissions Testing
-
-1. Revoke accessibility permissions
-2. Launch app
-3. Verify permission prompt appears
-4. Grant permission
-5. Verify hotkey works
+`SnapshotTests` render the popover (with history, empty, with a hidden item selected, with every
+banner), each fixture row, the image viewer and Settings (as the window opens, then every row at
+that width and at the minimum one), in light and dark, into `build/snapshots/` for a person to
+look at, as MacStats does. Nothing is compared with reference images: a test checks that something
+was drawn in the requested appearance, that the preview shows the newest clip, and that a hidden
+clip's text is in no text view. The clips come from `PreviewFixtures` (Debug builds only), which the
+`#Preview`s use too, in a store, defaults suite and pasteboard of their own, so the real history is
+never drawn. The README's `docs/assets/mac-clipboard.png` is `popover-light.png` with the Dev badge
+painted out (the test host is a Debug build); never a screenshot of a running copy. `ContentView` reaches `MenuBarController` only through `PopoverHost`, so a test or a
+preview stands in for it with `PreviewPopoverHost`, and `PermissionManager(granted:)` gives the
+banner a fixed state without polling.
 
 ## Debugging
 

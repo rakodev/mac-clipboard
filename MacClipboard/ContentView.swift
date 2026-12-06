@@ -2,432 +2,11 @@ import SwiftUI
 import CoreGraphics
 import ApplicationServices
 
-enum FilterTab: String, CaseIterable {
-    case all = "All"
-    case favorites = "Favorites"
-    case images = "Images"
-    case hidden = "Hidden"
-
-    var titleKey: LocalizedStringKey {
-        switch self {
-        case .all:
-            return "All"
-        case .favorites:
-            return "Favorites"
-        case .images:
-            return "Images"
-        case .hidden:
-            return "Hidden"
-        }
-    }
-}
-
-struct ClipboardTimeAgo {
-    /// Anything this new reads as "now". A clip that has just been captured, or an edit just saved
-    /// as a new item, is not "0 sec. ago" to the person watching it appear.
-    static let nowThreshold: TimeInterval = 5
-
-    static func makeFormatter() -> RelativeDateTimeFormatter {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter
-    }
-
-    static func string(for date: Date, relativeTo reference: Date, formatter: RelativeDateTimeFormatter) -> String {
-        // A negative interval (a clock change, or a timestamp taken a moment after this reference)
-        // also lands here, which is the right answer for it.
-        guard reference.timeIntervalSince(date) >= nowThreshold else {
-            return L10n.string("now", comment: "Relative time for a clipboard item created moments ago")
-        }
-
-        return formatter.localizedString(for: date, relativeTo: reference)
-    }
-}
-
-struct ClipboardFilter {
-    /// `sourceAppName` is what the item's source app is *shown* as, which is also the rule for
-    /// matching it: typing "Slack" finds what was copied out of Slack, and an app that has since
-    /// been uninstalled matches on the identifier the row prints for it because that is then the
-    /// only name it has. The bundle identifier of an installed app is deliberately not matched;
-    /// "com.google.Chrome" would make a search for "google" return every clip from Chrome.
-    ///
-    /// Injected so this stays a pure function: the real resolver is a LaunchServices lookup.
-    ///
-    /// `sourceBundleIdentifier` is the exact filter, and it is a different thing from the search
-    /// matching above: the search is a fuzzy find over everything a row shows, this is "only the
-    /// clips from that app". It is an identifier rather than a name because two apps can print the
-    /// same name and the identifier is what was actually recorded.
-    static func filteredItems(
-        from items: [ClipboardItem],
-        selectedFilter: FilterTab,
-        searchText: String,
-        sourceBundleIdentifier: String? = nil,
-        sourceAppName: (String) -> String? = { ClipboardSourceAppCatalog.app(for: $0).name }
-    ) -> [ClipboardItem] {
-        var filtered: [ClipboardItem]
-        switch selectedFilter {
-        case .all:
-            filtered = items
-        case .favorites:
-            filtered = items.filter { $0.isFavorite }
-        case .images:
-            filtered = items.filter { $0.type == .image }
-        case .hidden:
-            filtered = items.filter { $0.isSensitive }
-        }
-
-        if let sourceBundleIdentifier {
-            filtered = filtered.filter { $0.sourceBundleIdentifier == sourceBundleIdentifier }
-        }
-
-        guard !searchText.isEmpty else { return filtered }
-
-        filtered = filtered.filter { item in
-            let previewMatch = item.previewText.localizedCaseInsensitiveContains(searchText)
-            let fullTextMatch = item.fullText.localizedCaseInsensitiveContains(searchText)
-            let noteMatch = item.note?.localizedCaseInsensitiveContains(searchText) ?? false
-            let sourceMatch = item.sourceBundleIdentifier
-                .flatMap { sourceAppName($0) }?
-                .localizedCaseInsensitiveContains(searchText) ?? false
-            return previewMatch || fullTextMatch || noteMatch || sourceMatch
-        }
-
-        // Sort by score descending, keeping the original (recency) order for equal
-        // scores. Swift's sorted(by:) is not guaranteed stable, so we use the original
-        // index as an explicit tiebreaker to avoid items reshuffling on every recompute.
-        return filtered.enumerated().sorted { lhs, rhs in
-            let score1 = (lhs.element.isFavorite ? 2 : 0) + ((lhs.element.note?.isEmpty == false) ? 1 : 0)
-            let score2 = (rhs.element.isFavorite ? 2 : 0) + ((rhs.element.note?.isEmpty == false) ? 1 : 0)
-            if score1 != score2 { return score1 > score2 }
-            return lhs.offset < rhs.offset
-        }.map { $0.element }
-    }
-}
-
-/// Growing a multi-selection from the keyboard, with ⌘ or ⇧ held on an arrow key.
-///
-/// The set the popover keeps is free-form: ⌘-click toggles any row, in any order, and nothing
-/// records which rows went in together. An arrow key cannot work off that alone, because reversing
-/// direction has to give back exactly the rows the presses before it took, and a set with no anchor
-/// cannot say which those were. So a run of extends is a range between an anchor and the cursor,
-/// recomputed on every press, unioned with whatever was already selected when the run began.
-///
-/// Both modifiers extend: ⌘ because ⌘-click is this app's own multi-select gesture and the hand is
-/// already there, ⇧ because it is what every other list on the Mac uses.
-struct ClipboardSelectionExtension {
-    /// Where the current run started. Held by id rather than by index: a capture arriving while the
-    /// popover is open pushes a row in at the top and shifts every index below it, and the anchor
-    /// has to keep meaning the row the user started from.
-    struct Anchor: Equatable {
-        let itemId: UUID
-        /// What was selected when the run began, so ⌘-clicks made beforehand are not swept away by
-        /// a range that happens to pass over them and then retreat.
-        let base: Set<UUID>
-    }
-
-    struct Result: Equatable {
-        let index: Int
-        let selectedIds: Set<UUID>
-        let anchor: Anchor
-    }
-
-    /// `delta` is -1 for up and +1 for down.
-    ///
-    /// Returns nil at either end of the list, so the key changes nothing rather than redrawing the
-    /// same selection: pressing ⇧↑ on the first row should not quietly select it.
-    static func extending(
-        from currentIndex: Int,
-        by delta: Int,
-        in items: [ClipboardItem],
-        selectedIds: Set<UUID>,
-        anchor: Anchor?
-    ) -> Result? {
-        guard !items.isEmpty else { return nil }
-
-        let cursor = min(max(currentIndex, 0), items.count - 1)
-        let next = cursor + delta
-        guard items.indices.contains(next) else { return nil }
-
-        // An anchor whose row has been filtered away or deleted starts the run again from the
-        // cursor, which is the one place on screen the user can see it starting from.
-        let resolved: (index: Int, base: Set<UUID>) = anchor
-            .flatMap { candidate in
-                items.firstIndex(where: { $0.id == candidate.itemId })
-                    .map { (index: $0, base: candidate.base) }
-            }
-            ?? (index: cursor, base: selectedIds)
-
-        let range = min(resolved.index, next)...max(resolved.index, next)
-
-        return Result(
-            index: next,
-            selectedIds: resolved.base.union(items[range].map(\.id)),
-            anchor: Anchor(itemId: items[resolved.index].id, base: resolved.base)
-        )
-    }
-}
-
-/// What a key pressed over the popover means: something to search for, or something for the shortcut
-/// table.
-///
-/// It is a decision of its own because it has to be made *before* the shortcut table rather than in
-/// its default arm, and because the state it reads is subtle enough to be worth stating in tests.
-/// Two bugs live here, and both were the same mistake of asking the wrong question:
-///
-/// - A shortcut's key code matching, and then its ⌘ test failing, used to swallow the key: typing
-///   over the list, `f`, `d`, `z`, `e`, `h`, `v` and `n` searched for nothing at all. So the letters
-///   are claimed first, and only what carries ⌘ or ⌃ is left to the table.
-/// - Focus was read as an intention (`@FocusState`, set the instant it is assigned) rather than as
-///   the fact of holding the keyboard, which AppKit hands over a runloop pass or two later. Every
-///   key in that gap was tested against a flag that had already flipped, so it was neither claimed
-///   here nor delivered to a field that was not listening yet: typed quickly, "pickup" arrived as
-///   "pckup". `fieldHasKeyboard` is the fact, and `.extend` is what covers the gap.
-enum ClipboardSearchTyping {
-    struct State: Equatable {
-        /// Whether the search field is the one AppKit is delivering keys to.
-        let fieldHasKeyboard: Bool
-        let noteHasKeyboard: Bool
-        /// Whether a search has been started, whether or not the field has caught up.
-        let searchIsFocused: Bool
-        let searchIsEmpty: Bool
-    }
-
-    enum Outcome: Equatable {
-        /// Start a search with this text, replacing whatever the field was left showing, and ask for
-        /// focus.
-        case start(String)
-        /// Add to the search being typed. The field has not been handed the keyboard yet, so nothing
-        /// else would receive this key.
-        case extend(String)
-        /// Take the last character back off the search.
-        case deleteLast
-        /// Not typing. The shortcut table should have it.
-        case shortcut
-    }
-
-    /// Keys that carry a character but mean something else. Space is not one of them: it is a
-    /// character in a clip like any other.
-    private static let nonTypingKeyCodes: Set<UInt16> = [
-        36,  // Return
-        48,  // Tab
-        51,  // Delete
-        53,  // Escape
-        117, // Forward delete
-        123, 124, 125, 126, // Arrows
-        96, 97, 98, 99, 100, 101, 103, 111 // F1-F8
-    ]
-
-    private static let deleteKeyCode: UInt16 = 51
-
-    static func outcome(
-        characters: String?,
-        keyCode: UInt16,
-        modifiers: NSEvent.ModifierFlags,
-        state: State
-    ) -> Outcome {
-        // The field has the keyboard, so these keys are already going where they belong; and a note
-        // being written is not a search.
-        guard !state.fieldHasKeyboard, !state.noteHasKeyboard else { return .shortcut }
-
-        // ⌘ and ⌃ make a shortcut out of a letter. ⌥ does not: it composes characters, and ⌥e e is
-        // an é somebody meant to search for.
-        guard !modifiers.contains(.command), !modifiers.contains(.control) else { return .shortcut }
-
-        // Backspace only corrects a search that is being typed. Over the list it still means
-        // nothing, and ⌘⌫ was left to the table above.
-        if keyCode == deleteKeyCode {
-            return state.searchIsFocused && !state.searchIsEmpty ? .deleteLast : .shortcut
-        }
-
-        guard isTypedCharacter(characters: characters, keyCode: keyCode),
-              let characters else { return .shortcut }
-
-        return state.searchIsFocused ? .extend(characters) : .start(characters)
-    }
-
-    /// Whether the key is something a user could be searching for. Digits are, since `0`-`9` stopped
-    /// jumping the selection: a clip is as likely to be found by a house number or a year as by a
-    /// word, and a search that silently ignores every digit typed at it is worse than no search.
-    static func isTypedCharacter(characters: String?, keyCode: UInt16) -> Bool {
-        guard let characters, let char = characters.first else { return false }
-        guard !nonTypingKeyCodes.contains(keyCode) else { return false }
-
-        return char.isPrintableASCII || char.isLetter || char.isNumber || char.isSymbol || char == " "
-    }
-}
-
-/// A text clip that is *exactly* a colour, shown as a swatch beside the row and in the preview.
-///
-/// Derived at display time and stored nowhere, so there is no attribute, no migration, and a history
-/// with no colours in it pays nothing. `#3A7BD5` is a string that says nothing until you paste it
-/// somewhere that renders it, and the swatch is the whole feature: it turns a row of hex into the
-/// colour it names.
-///
-/// The scoping rule is what keeps it from becoming noise: the **whole trimmed clip** has to be a
-/// colour. Matching a colour found anywhere inside the text would put a swatch on most CSS, most
-/// stylesheets, and a good deal of ordinary code, which is a marker that means nothing because it is
-/// on everything.
-struct ClipboardColorSwatch: Equatable {
-    /// 0...255 rather than a fraction, so `hexLabel` is the bytes back out rather than a float
-    /// rounded a second time.
-    let red: Int
-    let green: Int
-    let blue: Int
-    /// 0...1. Below 1 the swatch is drawn over a checkerboard, because a translucent colour over the
-    /// row's background is indistinguishable from a lighter opaque one.
-    let alpha: Double
-    /// The trimmed source, kept only so the preview can tell whether `hexLabel` says anything the
-    /// clip does not already say itself.
-    let sourceText: String
-
-    /// Longer than this cannot be a colour, and the check runs before anything is allocated: a
-    /// 5,000 character clip must not pay for a trim and a lowercase to find out it is not seven
-    /// characters of hex. This is what makes the parse free on a full history.
-    static let maxLength = 40
-
-    // MARK: - Parsing
-
-    /// Nil for anything that is not a text item whose entire content is a colour.
-    static func swatch(for item: ClipboardItem?) -> ClipboardColorSwatch? {
-        guard let item, item.type == .text else { return nil }
-        return parse(item.fullText)
-    }
-
-    static func parse(_ text: String) -> ClipboardColorSwatch? {
-        // `prefix` stops counting at the cap, so this is bounded work whatever the clip holds.
-        guard text.prefix(maxLength + 1).count <= maxLength else { return nil }
-
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        if trimmed.hasPrefix("#") {
-            return parseHex(trimmed)
-        }
-        return parseFunctional(trimmed)
-    }
-
-    /// `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, in either case.
-    ///
-    /// Four digit counts and nothing between them: `#GGHHII` is the length of a colour and none of
-    /// the characters, and `#1234567` is hex of a length no notation has. Both are the near misses
-    /// this has to refuse, since a swatch showing a colour the clip does not name is worse than no
-    /// swatch at all.
-    private static func parseHex(_ trimmed: String) -> ClipboardColorSwatch? {
-        let digits = trimmed.dropFirst()
-        // ASCII as well as hex: `Character.isHexDigit` accepts the fullwidth forms, and `#ＡＢＣ` is
-        // not something anyone copied meaning a colour.
-        guard digits.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
-
-        let values = digits.compactMap { $0.hexDigitValue }
-        switch values.count {
-        case 3:
-            // Each nibble doubles: F becomes FF, which is ×17.
-            return make(values[0] * 17, values[1] * 17, values[2] * 17, 1, trimmed)
-        case 4:
-            return make(values[0] * 17, values[1] * 17, values[2] * 17, Double(values[3] * 17) / 255, trimmed)
-        case 6:
-            return make(values[0] << 4 | values[1], values[2] << 4 | values[3], values[4] << 4 | values[5], 1, trimmed)
-        case 8:
-            return make(
-                values[0] << 4 | values[1],
-                values[2] << 4 | values[3],
-                values[4] << 4 | values[5],
-                Double(values[6] << 4 | values[7]) / 255,
-                trimmed
-            )
-        default:
-            return nil
-        }
-    }
-
-    /// `rgb(255, 87, 51)` and `rgba(255, 87, 51, 0.5)`, plus the space-separated spelling CSS Color 4
-    /// added: `rgb(255 87 51 / 50%)`.
-    ///
-    /// `rgb` and `rgba` are aliases in that spec, so both take three or four components rather than
-    /// each being held to its own name. Channels are whole numbers only: `rgb(100%, 0%, 0%)` is a
-    /// colour this refuses, which costs a swatch on a notation almost nobody copies and keeps the
-    /// parse to one rule per component.
-    private static func parseFunctional(_ trimmed: String) -> ClipboardColorSwatch? {
-        let lowered = trimmed.lowercased()
-        guard lowered.hasSuffix(")") else { return nil }
-
-        let body: Substring
-        if lowered.hasPrefix("rgba(") {
-            body = lowered.dropFirst(5).dropLast()
-        } else if lowered.hasPrefix("rgb(") {
-            body = lowered.dropFirst(4).dropLast()
-        } else {
-            return nil
-        }
-
-        // A comma anywhere means the legacy spelling; without one the components are separated by
-        // whitespace and the alpha by a slash. Mixing them gives a field that parses as neither.
-        let fields: [String] = body.contains(",")
-            ? body.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-            : body.split(whereSeparator: { $0 == "/" || $0.isWhitespace }).map(String.init)
-
-        guard fields.count == 3 || fields.count == 4 else { return nil }
-        guard let red = Int(fields[0]), let green = Int(fields[1]), let blue = Int(fields[2]) else { return nil }
-
-        var alpha = 1.0
-        if fields.count == 4 {
-            guard let parsed = parseAlpha(fields[3]) else { return nil }
-            alpha = parsed
-        }
-
-        return make(red, green, blue, alpha, trimmed)
-    }
-
-    /// `0.5` or `50%`.
-    private static func parseAlpha(_ field: String) -> Double? {
-        if field.hasSuffix("%") {
-            guard let percent = Double(field.dropLast()) else { return nil }
-            return percent / 100
-        }
-        return Double(field)
-    }
-
-    /// Out of range is clamped rather than refused, which is what a browser does with it.
-    /// `rgb(300, 0, 0)` is a colour somebody wrote badly, not a clip that means something else.
-    private static func make(_ red: Int, _ green: Int, _ blue: Int, _ alpha: Double, _ source: String) -> ClipboardColorSwatch {
-        ClipboardColorSwatch(
-            red: min(max(red, 0), 255),
-            green: min(max(green, 0), 255),
-            blue: min(max(blue, 0), 255),
-            alpha: min(max(alpha, 0), 1),
-            sourceText: source
-        )
-    }
-
-    // MARK: - Display
-
-    /// sRGB, deliberately: that is what a hex colour on the web means, and reading it in the display
-    /// profile would show a colour other than the one the clip names.
-    var color: Color {
-        Color(.sRGB, red: Double(red) / 255, green: Double(green) / 255, blue: Double(blue) / 255, opacity: alpha)
-    }
-
-    var isTranslucent: Bool { alpha < 1 }
-
-    var hexLabel: String {
-        let base = String(format: "#%02X%02X%02X", red, green, blue)
-        guard isTranslucent else { return base }
-        return base + String(format: "%02X", Int((alpha * 255).rounded()))
-    }
-
-    /// Whether the preview should print `hexLabel` beside the swatch.
-    ///
-    /// False for a clip that already reads as that hex, whatever case it is written in, so the
-    /// common item does not get a label repeating the line above it. True for `rgb(255, 87, 51)` and
-    /// for `#F53`, where the hex is the conversion the user would otherwise do by hand.
-    var addsHexLabel: Bool {
-        sourceText.uppercased() != hexLabel
-    }
-}
-
 struct ContentView: View {
     @ObservedObject var clipboardMonitor: ClipboardMonitor
-    @ObservedObject var menuBarController: MenuBarController
+    let host: any PopoverHost
+    /// A copy kept in step with the host: Settings, where the hotkey changes, can be open beside the popover.
+    @State private var isGlobalHotkeyUnavailable: Bool
     @State private var selectedItem: ClipboardItem?
     @State private var searchText = ""
     @State private var debouncedSearchText = ""
@@ -437,6 +16,8 @@ struct ContentView: View {
     @State private var selectedIndex: Int = 0
     @State private var showImageModal = false
     @State private var selectedFilter: FilterTab = .all
+    @Namespace private var filterHighlight
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The one app the list is narrowed to, or nil for all of them. Deliberately not persisted and
     /// not a preference: `showPopover` rebuilds this view on every open, so the filter lasts as long
     /// as the popover does. A source filter that outlived the session would be a way to lose clips
@@ -485,12 +66,14 @@ struct ContentView: View {
     @State private var editCaretOffset: Int?
 
     @ObservedObject private var permissionManager: PermissionManager
-    @ObservedObject private var userPreferences = UserPreferencesManager.shared
+    @ObservedObject private var userPreferences: UserPreferencesManager
 
-    init(clipboardMonitor: ClipboardMonitor, menuBarController: MenuBarController) {
+    init(clipboardMonitor: ClipboardMonitor, host: any PopoverHost, userPreferences: UserPreferencesManager = .shared) {
         self.clipboardMonitor = clipboardMonitor
-        self.menuBarController = menuBarController
-        self.permissionManager = menuBarController.permissionManager
+        self.host = host
+        self.permissionManager = host.permissionManager
+        self.userPreferences = userPreferences
+        _isGlobalHotkeyUnavailable = State(initialValue: host.isGlobalHotkeyUnavailable)
     }
     
     private var filteredItems: [ClipboardItem] {
@@ -529,13 +112,13 @@ struct ContentView: View {
         let screenHeight = NSScreen.main?.visibleFrame.height ?? 1000
         let maxAllowedHeight = screenHeight * 0.6 // Reduced to 60% for cleaner look
 
-        let itemHeight: CGFloat = 32  // Compact row height
+        let itemHeight: CGFloat = 41  // A row and the gap below it
 
         // Permission banner height (when shown)
         let permissionHeight: CGFloat = !permissionManager.isAccessibilityGranted ? 80 : 0
 
         // Hotkey conflict banner height (when shown)
-        let hotkeyWarningHeight: CGFloat = menuBarController.isGlobalHotkeyUnavailable ? 58 : 0
+        let hotkeyWarningHeight: CGFloat = isGlobalHotkeyUnavailable ? 58 : 0
 
         // Paused banner height (when shown)
         let capturePausedHeight: CGFloat = clipboardMonitor.isCapturePaused ? 52 : 0
@@ -550,7 +133,7 @@ struct ContentView: View {
             )
         }
 
-        let baseHeight: CGFloat = 78  // header + search + filter picker + minimal padding
+        let baseHeight: CGFloat = 98  // Header, search, filters, and the list's padding
 
         // Calculate items to show based on available content
         let itemCount = filteredItems.count
@@ -582,7 +165,7 @@ struct ContentView: View {
             if !permissionManager.isAccessibilityGranted {
                 permissionBanner
             }
-            if menuBarController.isGlobalHotkeyUnavailable {
+            if isGlobalHotkeyUnavailable {
                 hotkeyConflictBanner
             }
             if clipboardMonitor.isCapturePaused {
@@ -610,19 +193,21 @@ struct ContentView: View {
                     onSaveAndPaste: { saveEdit(thenPaste: true) }
                 )
             } else if showShortcuts {
-                ShortcutReferenceView()
+                ShortcutReferenceView(globalHotkey: userPreferences.globalHotkey.compactDisplayString)
             } else if filteredItems.isEmpty {
                 ClipboardEmptyStateView(
                     selectedFilter: selectedFilter,
-                    isCapturePaused: clipboardMonitor.isCapturePaused
+                    isCapturePaused: clipboardMonitor.isCapturePaused,
+                    hotkey: userPreferences.hotKeyEnabled && !isGlobalHotkeyUnavailable
+                        ? userPreferences.globalHotkey.compactDisplayString : nil
                 )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                if let selectedItem = selectedItem {
-                    // Horizontal layout with list and preview side by side
-                    HStack(spacing: 0) {
-                        clipboardListView
-                            .frame(width: 260)
+                // One list whatever the selection: rebuilding it in another branch left the scroll-to-top button showing.
+                HStack(spacing: 0) {
+                    clipboardListView
+                        .frame(width: selectedItem == nil ? nil : 260)
+                    if let selectedItem = selectedItem {
                         Divider()
                         ClipboardCompactPreviewView(
                             item: selectedItem,
@@ -632,14 +217,10 @@ struct ContentView: View {
                             editingNote: $editingNote,
                             isNoteFocused: $isNoteFocused,
                             showImageModal: $showImageModal,
-                            onCopy: {
-                                guard clipboardMonitor.copyToClipboard(selectedItem) else {
-                                    showActionStatus(.nothingToPaste)
-                                    return
-                                }
-                                menuBarController.hidePopoverAndActivatePreviousApp()
+                            onPaste: {
+                                pasteItem(selectedItem)
                             },
-                            onCopyPlain: {
+                            onPastePlain: {
                                 pasteItem(selectedItem, asPlainText: true)
                             },
                             onToggleFavorite: {
@@ -693,9 +274,6 @@ struct ContentView: View {
                             .frame(width: 259)
                             .id(selectedItem.id)
                     }
-                } else {
-                    // Full width list when no preview
-                    clipboardListView
                 }
             }
         }
@@ -732,10 +310,11 @@ struct ContentView: View {
             // Clear revealed sensitive items when popover closes
             revealedSensitiveIds.removeAll()
         }
+        .onReceive(host.isGlobalHotkeyUnavailablePublisher) { isGlobalHotkeyUnavailable = $0 }
         .onChange(of: editText) { newValue in
             // Mirror every keystroke into the controller's draft. This view does not survive the
             // popover closing, and the draft has to.
-            menuBarController.editDraft.update(text: newValue)
+            host.editDraft.update(text: newValue)
         }
         .onChange(of: searchText) { newValue in
             // Debounce search to keep typing smooth
@@ -1062,57 +641,30 @@ struct ContentView: View {
 
             Spacer()
 
-            Button(action: {
-                clipboardMonitor.toggleCapturePaused()
-            }) {
-                Image(systemName: clipboardMonitor.isCapturePaused ? "play.circle" : "pause.circle")
-                    .foregroundColor(clipboardMonitor.isCapturePaused ? .accentColor : .secondary)
+            HStack(spacing: 2) {
+                HeaderIconButton(
+                    systemName: clipboardMonitor.isCapturePaused ? "play.circle" : "pause.circle",
+                    isActive: clipboardMonitor.isCapturePaused,
+                    label: clipboardMonitor.isCapturePaused ? "Resume Capture" : "Pause Capture",
+                    help: clipboardMonitor.isCapturePaused
+                        ? "Resume capture and start saving new copies again"
+                        : "Pause capture: new copies are not saved until you resume. Your history is kept."
+                ) {
+                    clipboardMonitor.toggleCapturePaused()
+                }
+                HeaderIconButton(systemName: "keyboard", isActive: showShortcuts, label: "Keyboard Shortcuts", help: "Keyboard Shortcuts (⌘/)") {
+                    showShortcuts.toggle()
+                }
+                HeaderIconButton(systemName: "gearshape", label: "Settings", help: "Settings") {
+                    host.showSettings()
+                }
+                HeaderIconButton(systemName: "trash", label: "Clear History", help: "Clear History") {
+                    showClearConfirmation = true
+                }
+                HeaderIconButton(systemName: "xmark", label: "Close", help: "Close") {
+                    host.hidePopover()
+                }
             }
-            .buttonStyle(PlainButtonStyle())
-            .accessibilityLabel(clipboardMonitor.isCapturePaused ? "Resume Capture" : "Pause Capture")
-            .help(clipboardMonitor.isCapturePaused
-                  ? "Resume capture and start saving new copies again"
-                  : "Pause capture: new copies are not saved until you resume. Your history is kept.")
-
-            Button(action: {
-                showShortcuts.toggle()
-            }) {
-                Image(systemName: "keyboard")
-                    .foregroundColor(showShortcuts ? .accentColor : .secondary)
-            }
-            .buttonStyle(PlainButtonStyle())
-            .accessibilityLabel("Keyboard Shortcuts")
-            .help("Keyboard Shortcuts (⌘/)")
-
-            Button(action: {
-                menuBarController.showSettings()
-            }) {
-                Image(systemName: "gearshape")
-                    .foregroundColor(.secondary)
-            }
-            .buttonStyle(PlainButtonStyle())
-            .accessibilityLabel("Settings")
-            .help("Settings")
-            
-            Button(action: {
-                showClearConfirmation = true
-            }) {
-                Image(systemName: "trash")
-                    .foregroundColor(.secondary)
-            }
-            .buttonStyle(PlainButtonStyle())
-            .accessibilityLabel("Clear History")
-            .help("Clear History")
-            
-            Button(action: {
-                menuBarController.hidePopover()
-            }) {
-                Image(systemName: "xmark")
-                    .foregroundColor(.secondary)
-            }
-            .buttonStyle(PlainButtonStyle())
-            .accessibilityLabel("Close")
-            .help("Close")
         }
         .padding(.horizontal, 12)
         .padding(.top, 8)
@@ -1226,13 +778,21 @@ struct ContentView: View {
     }
 
     private var filterPickerView: some View {
-        Picker("", selection: $selectedFilter) {
+        HStack(spacing: 4) {
             ForEach(FilterTab.allCases, id: \.self) { tab in
-                Text(tab.titleKey).tag(tab)
+                FilterPill(
+                    tab: tab,
+                    count: clipboardMonitor.clipboardHistory.lazy.filter(tab.includes).count,
+                    isSelected: selectedFilter == tab,
+                    highlight: filterHighlight
+                ) {
+                    selectedFilter = tab
+                }
             }
+            Spacer(minLength: 0)
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
+        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8), value: selectedFilter)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Clipboard Filter")
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
@@ -1249,7 +809,7 @@ struct ContentView: View {
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(spacing: 0) {
+                    LazyVStack(spacing: 2) {
                         ForEach(Array(filteredItems.enumerated()), id: \.element.id) { index, item in
                             ClipboardItemRow(
                                 item: item,
@@ -1302,6 +862,8 @@ struct ContentView: View {
                         }
                     }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
                 .frame(maxWidth: .infinity)
                 // Rebuilt when the search settles, never per keystroke: this identity throws the
                 // whole scroll view away and builds it again, and doing that on every letter is what
@@ -1380,7 +942,7 @@ struct ContentView: View {
         editText = item.fullText
         editDraftRestored = false
         isEditing = true
-        menuBarController.editDraft.begin(source: item, text: item.fullText)
+        host.editDraft.begin(source: item, text: item.fullText)
         editCaretOffset = caretOffset ?? 0
         editorFocusToken += 1
     }
@@ -1388,8 +950,8 @@ struct ContentView: View {
     /// Picks up an edit that closing the popover interrupted. The draft lives on the controller
     /// precisely because this view is rebuilt from scratch on every open.
     private func restoreEditDraftIfNeeded() {
-        guard let draft = menuBarController.editDraft.draft, draft.isDirty else {
-            menuBarController.editDraft.clear()
+        guard let draft = host.editDraft.draft, draft.isDirty else {
+            host.editDraft.clear()
             return
         }
 
@@ -1424,7 +986,7 @@ struct ContentView: View {
     }
 
     private func endEditing(selecting id: UUID?) {
-        menuBarController.editDraft.clear()
+        host.editDraft.clear()
         isEditing = false
         editSource = nil
         editText = ""
@@ -1749,15 +1311,8 @@ struct ContentView: View {
         clipboardMonitor.loadImageIfNeeded(item) { image in
             loadingImageIds.remove(item.id)
             if let image = image {
-                loadedImages[item.id] = image
-                // Limit cache size to prevent memory bloat
-                if loadedImages.count > 20 {
-                    // Remove oldest entries (this is a simple approach)
-                    let keysToRemove = Array(loadedImages.keys.prefix(loadedImages.count - 20))
-                    for key in keysToRemove {
-                        loadedImages.removeValue(forKey: key)
-                    }
-                }
+                // Only the preview reads it, and the history may unload the image while it is selected.
+                loadedImages = [item.id: image]
             }
         }
     }
@@ -1797,7 +1352,7 @@ struct ContentView: View {
     
     private func updatePopoverSize() {
         DispatchQueue.main.async {
-            self.menuBarController.updatePopoverSize(to: NSSize(width: 520, height: self.dynamicHeight))
+            self.host.updatePopoverSize(to: NSSize(width: 520, height: self.dynamicHeight))
         }
     }
     
@@ -1814,9 +1369,9 @@ struct ContentView: View {
         }
 
         // Hide popover & activate previous app
-        menuBarController.hidePopoverAndActivatePreviousApp()
+        host.hidePopoverAndActivatePreviousApp()
         // Ask controller to schedule paste once previous app regains focus
-        menuBarController.schedulePasteAfterActivation()
+        host.schedulePasteAfterActivation()
     }
     
     // MARK: - Key Event Handling
@@ -1909,7 +1464,7 @@ struct ContentView: View {
                 unfocusSearch()
                 return true
             }
-            menuBarController.hidePopoverAndActivatePreviousApp()
+            host.hidePopoverAndActivatePreviousApp()
             return true
         case 3: // F key
             if keyEvent.modifierFlags.contains(.command) && userPreferences.shortcutsEnabled {
@@ -2079,1662 +1634,6 @@ struct ContentView: View {
     }
 }
 
-struct ClipboardDeletionConfirmationContent {
-    static func deleteTitle(selectedCount: Int) -> String {
-        selectedCount == 0 ? "Delete Items" : "Delete Selected Items?"
-    }
-
-    static func deleteMessage(selectedCount: Int) -> String {
-        if selectedCount == 0 {
-            return "Choose to delete the currently previewed item or clear all history."
-        }
-
-        return "This will permanently delete \(selectedCount) selected item\(selectedCount == 1 ? "" : "s"). This action cannot be undone."
-    }
-
-    static func selectedDeleteButtonTitle(selectedCount: Int) -> String {
-        "Delete \(selectedCount) Item\(selectedCount == 1 ? "" : "s")"
-    }
-
-    static func deleteAllChoiceTitle(itemCount: Int) -> String {
-        "Delete All \(itemCount) Items..."
-    }
-
-    static func deleteAllTitle(itemCount: Int) -> String {
-        "Delete All \(itemCount) Items?"
-    }
-
-    static func deleteAllMessage(itemCount: Int) -> String {
-        "Are you sure? This will permanently delete \(itemCount) item\(itemCount == 1 ? "" : "s") from your clipboard history. Favorites are kept, so unstar anything you also want removed. This action cannot be undone."
-    }
-}
-
-struct ClipboardMergedCopyContent {
-    /// The context menu entry, which is the one place the action can describe itself *before* it
-    /// runs. So it carries all three things a user needs to predict the result: how many items,
-    /// which order, and how many of the ones they picked are being left out.
-    ///
-    /// With nothing mergeable it stays visible and says how to make a selection instead of
-    /// disappearing. A ⌘-click on a second row is not a gesture anyone finds by accident, and a
-    /// greyed entry that explains itself is the cheapest place in a menu bar app to teach it.
-    static func actionTitle(for plan: ClipboardMergedCopy.Plan?) -> String {
-        guard let plan else { return "Copy Merged (⌘-Click Two or More Text Items)" }
-
-        let base = "Copy \(plan.mergedCount) Merged, Top to Bottom"
-        guard plan.skippedCount > 0 else { return base }
-        return "\(base) (\(plan.skippedCount) Skipped)"
-    }
-}
-
-struct ClipboardTextSplitContent {
-    /// The context menu entry. Like Copy Merged's it states the count before the action runs, and
-    /// with nothing to split it says what would make it available rather than disappearing.
-    ///
-    /// It names the *selected* item because a right click does not move the cursor, so the row under
-    /// the pointer and the row this would take are not always the same one.
-    static func actionTitle(for plan: ClipboardTextSplit.Plan?) -> String {
-        guard let plan else { return "Split into Lines (Select a Multi-Line Text Item)" }
-        return "Split Selected Item into \(plan.pieceCount) Items"
-    }
-
-    static func confirmationTitle(pieceCount: Int) -> String {
-        "Split into \(pieceCount) Items?"
-    }
-
-    /// The one action in the popover that multiplies rows, so the confirmation says what that costs
-    /// rather than only how many there are. The history limit is named only when the split would
-    /// actually reach it: an accurate warning that does not apply is how a confirmation stops being
-    /// read at all.
-    static func confirmationMessage(pieceCount: Int, historyLimit: Int) -> String {
-        var message = "This adds \(pieceCount) items to your history, one per line, and leaves the original item as it is."
-        if pieceCount >= historyLimit {
-            message += " Your history keeps \(historyLimit) items, so the oldest non-favorites will be pushed out."
-        }
-        return message
-    }
-
-    static func confirmButtonTitle(pieceCount: Int) -> String {
-        "Split into \(pieceCount) Items"
-    }
-}
-
-private struct ClipboardDeletionConfirmationModifier: ViewModifier {
-    let selectedItem: ClipboardItem?
-    @Binding var selectedItemIds: Set<UUID>
-    let itemCount: Int
-    @Binding var showDeleteConfirmation: Bool
-    @Binding var showDeleteAllConfirmation: Bool
-    let onDeleteCurrent: (ClipboardItem) -> Void
-    let onDeleteSelected: (Set<UUID>) -> Void
-    let onDeleteAll: () -> Void
-
-    func body(content: Content) -> some View {
-        content
-            .alert(
-                ClipboardDeletionConfirmationContent.deleteTitle(selectedCount: selectedItemIds.count),
-                isPresented: $showDeleteConfirmation
-            ) {
-                if selectedItemIds.isEmpty {
-                    Button("Cancel", role: .cancel) { }
-                    if let selectedItem {
-                        Button("Delete Current Item", role: .destructive) {
-                            onDeleteCurrent(selectedItem)
-                        }
-                    }
-                    Button(ClipboardDeletionConfirmationContent.deleteAllChoiceTitle(itemCount: itemCount)) {
-                        showDeleteAllConfirmation = true
-                    }
-                } else {
-                    Button("Cancel", role: .cancel) { }
-                    Button(ClipboardDeletionConfirmationContent.selectedDeleteButtonTitle(selectedCount: selectedItemIds.count), role: .destructive) {
-                        // The anchor is dropped by `onDeleteSelected`: this modifier holds the set
-                        // and nothing else about the selection.
-                        onDeleteSelected(selectedItemIds)
-                        selectedItemIds.removeAll()
-                    }
-                }
-            } message: {
-                Text(ClipboardDeletionConfirmationContent.deleteMessage(selectedCount: selectedItemIds.count))
-            }
-            .alert(
-                ClipboardDeletionConfirmationContent.deleteAllTitle(itemCount: itemCount),
-                isPresented: $showDeleteAllConfirmation
-            ) {
-                Button("Cancel", role: .cancel) { }
-                Button("Yes, Delete All", role: .destructive) {
-                    onDeleteAll()
-                }
-            } message: {
-                Text(ClipboardDeletionConfirmationContent.deleteAllMessage(itemCount: itemCount))
-            }
-    }
-}
-
-private extension View {
-    func clipboardDeletionConfirmation(
-        selectedItem: ClipboardItem?,
-        selectedItemIds: Binding<Set<UUID>>,
-        itemCount: Int,
-        showDeleteConfirmation: Binding<Bool>,
-        showDeleteAllConfirmation: Binding<Bool>,
-        onDeleteCurrent: @escaping (ClipboardItem) -> Void,
-        onDeleteSelected: @escaping (Set<UUID>) -> Void,
-        onDeleteAll: @escaping () -> Void
-    ) -> some View {
-        modifier(
-            ClipboardDeletionConfirmationModifier(
-                selectedItem: selectedItem,
-                selectedItemIds: selectedItemIds,
-                itemCount: itemCount,
-                showDeleteConfirmation: showDeleteConfirmation,
-                showDeleteAllConfirmation: showDeleteAllConfirmation,
-                onDeleteCurrent: onDeleteCurrent,
-                onDeleteSelected: onDeleteSelected,
-                onDeleteAll: onDeleteAll
-            )
-        )
-    }
-}
-
-struct ClipboardCompactPreviewView: View {
-    let item: ClipboardItem
-    let isRevealed: Bool
-    let loadedImage: NSImage?
-    let isLoadingImage: Bool
-    @Binding var editingNote: String
-    @FocusState.Binding var isNoteFocused: Bool
-    @Binding var showImageModal: Bool
-    let onCopy: () -> Void
-    /// Pastes the item without the formatting it was copied with. Only offered for an item that
-    /// has any, so it never appears as a choice with no second half.
-    let onCopyPlain: () -> Void
-    let onToggleFavorite: () -> Void
-    let onToggleSensitive: () -> Void
-    let onToggleReveal: () -> Void
-    let onReveal: () -> Void
-    let onLoadImage: () -> Void
-    /// False for a masked image, so the button explains itself rather than disappearing: reading a
-    /// hidden image would write out text the user never got to see.
-    let canRecognizeText: Bool
-    let isRecognizingText: Bool
-    let onRecognizeText: () -> Void
-    let onSaveNote: () -> Void
-    /// Opens the editor. The offset is where in the text the caret should land, nil for the start.
-    let onEdit: (Int?) -> Void
-    /// Narrows the list to the clips copied out of this item's source app, by bundle identifier.
-    let onSearchSource: (String) -> Void
-    /// Escape while the preview text has the keyboard: hand it back to the list.
-    let onReleaseKeyboard: () -> Void
-
-    private var isMasked: Bool {
-        item.isSensitive && !isRevealed
-    }
-
-    private var displayImage: NSImage? {
-        (item.content as? NSImage) ?? loadedImage
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            toolbar
-            metadataRow
-            previewContent
-
-            Spacer()
-
-            noteField
-        }
-        .padding(6)
-        .background(Color(NSColor.controlBackgroundColor))
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear {
-            editingNote = item.note ?? ""
-        }
-        .onChange(of: item.id) { _ in
-            editingNote = item.note ?? ""
-        }
-    }
-
-    private var toolbar: some View {
-        HStack {
-            Text("Preview")
-                .font(.caption)
-                .fontWeight(.semibold)
-                .foregroundColor(.primary)
-
-            Spacer()
-
-            // Tighter than the default spacing: with a sensitive text item this row carries four
-            // icons and the Copy button in 259pt.
-            HStack(spacing: 6) {
-                Button(action: onToggleFavorite) {
-                    Image(systemName: item.isFavorite ? "star.fill" : "star")
-                        .font(.system(size: 12))
-                        .foregroundColor(item.isFavorite ? .yellow : .secondary)
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(item.isFavorite ? "Remove from favorites" : "Add to favorites")
-                .help(item.isFavorite ? "Remove from favorites (⌘D)" : "Add to favorites (⌘D)")
-
-                Button(action: onToggleSensitive) {
-                    Image(systemName: item.isSensitive ? "lock.fill" : "lock.open")
-                        .font(.system(size: 12))
-                        .foregroundColor(item.isSensitive ? .orange : .secondary)
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(item.isSensitive ? "Remove sensitive flag" : "Mark as sensitive")
-                .help(item.isSensitive ? "Remove sensitive flag (⌘H)" : "Mark as sensitive (⌘H)")
-
-                if item.isSensitive {
-                    Button(action: onToggleReveal) {
-                        Image(systemName: isMasked ? "eye" : "eye.slash")
-                            .font(.system(size: 12))
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel(isMasked ? "Reveal content" : "Hide content")
-                    .help(isMasked ? "Reveal content (⌘V)" : "Hide content (⌘V)")
-                }
-
-                if item.type == .text {
-                    Button(action: { onEdit(nil) }) {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(isMasked)
-                    .accessibilityLabel("Edit a copy")
-                    .help(isMasked ? "Reveal this item before editing it (⌘V)" : "Edit a copy, saved as a new item (⌘E)")
-                }
-
-                if item.type == .image {
-                    recognizeTextButton
-                }
-            }
-
-            Button("Copy ⏎", action: onCopy)
-                .buttonStyle(.bordered)
-                .font(.caption)
-                .controlSize(.small)
-        }
-    }
-
-    /// Reading the text in an image, which is the one action here that takes long enough to need a
-    /// state of its own: the spinner replaces the button in the same 12pt slot, so the row does not
-    /// resize while it runs. The on-device claim is in the tooltip rather than in the row, because it
-    /// is the answer to "where does this image go", and that question is asked before pressing it.
-    @ViewBuilder private var recognizeTextButton: some View {
-        if isRecognizingText {
-            ProgressView()
-                .controlSize(.small)
-                .scaleEffect(0.7)
-                .frame(width: 14, height: 14)
-                .accessibilityLabel("Reading the text in this image")
-                .help("Reading the text in this image, on this Mac")
-        } else {
-            Button(action: onRecognizeText) {
-                Image(systemName: "text.viewfinder")
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-            }
-            .buttonStyle(.borderless)
-            .disabled(!canRecognizeText)
-            .accessibilityLabel("Read the text in this image")
-            .help(canRecognizeText
-                ? "Read the text in this image on this Mac, saved as a new item (⌘R)"
-                : "Reveal this item before reading its text (⌘V)")
-        }
-    }
-
-    private var metadataRow: some View {
-        HStack(spacing: 8) {
-            // Ahead of the type-specific counts, and shared by all three of them: an image and a
-            // set of files were copied out of an app just as text was.
-            if let sourceBundleIdentifier = item.sourceBundleIdentifier {
-                sourceApp(bundleIdentifier: sourceBundleIdentifier)
-            }
-
-            switch item.type {
-            case .text:
-                textMetadata
-            case .image:
-                imageMetadata
-            case .file:
-                fileMetadata
-            }
-
-            Spacer(minLength: 4)
-
-            // Pinned to the trailing edge, ahead of the counts, and never compressed. Packed in
-            // beside them it was squeezed as the numbers grew: a 5,510 character clip rendered the
-            // separators at zero width, wrapped the badge onto two lines and shrank the button
-            // below its own label, so the action appeared on some items and not others. The counts
-            // are what may truncate here; the action is not.
-            if item.carriesFormatting {
-                formattingActions
-                    .fixedSize()
-                    .layoutPriority(1)
-            }
-        }
-        .padding(.top, 2)
-    }
-
-    /// The formatting marker and the paste that drops it, which only exist together: the marker
-    /// says a paste keeps the styling, and the button beside it is how to get the other outcome.
-    private var formattingActions: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "textformat")
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-                .accessibilityLabel("Keeps its formatting")
-                .help("Pasting this item keeps the formatting it was copied with")
-
-            Button("Plain ⇧⏎", action: onCopyPlain)
-                .buttonStyle(.borderless)
-                .font(.system(size: 10))
-                .accessibilityLabel("Paste without formatting")
-                .help("Paste without formatting (⇧⏎)")
-        }
-    }
-
-    /// The name beside the icon, and the second way into the source filter: the first is the menu
-    /// in the search bar, and this is the same filter reached from the item that prompted the
-    /// thought. It sets the filter rather than typing the name, so it is exact.
-    private func sourceApp(bundleIdentifier: String) -> some View {
-        let app = ClipboardSourceAppCatalog.app(for: bundleIdentifier)
-
-        return Button {
-            onSearchSource(bundleIdentifier)
-        } label: {
-            HStack(spacing: 3) {
-                ClipboardSourceAppIcon(bundleIdentifier: bundleIdentifier, size: 12)
-                Text(app.name)
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .buttonStyle(.borderless)
-        .fixedSize()
-        .accessibilityLabel("Show clips copied from \(app.name)")
-        .help("Show the clips copied from \(app.name)")
-    }
-
-    @ViewBuilder private var textMetadata: some View {
-        let charCount = item.fullText.count
-        let lineCount = item.fullText.components(separatedBy: .newlines).count
-        // First, and shown whether or not the item is masked, like the formatting marker: where a
-        // clip came from is not its content. It matters most on the items nobody watched arrive.
-        if item.isRecognizedText {
-            Image(systemName: "text.viewfinder")
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-                .fixedSize()
-                .accessibilityLabel("Read from an image")
-                .help("This text was read from an image, on this Mac")
-            Text("•")
-                .font(.system(size: 10))
-                .foregroundColor(.secondary.opacity(0.6))
-                .fixedSize()
-        }
-        // Ahead of the counts, because it is the one thing here that says what the clip *is*. Behind
-        // the mask, for the reason the row's swatch is.
-        if !isMasked, let swatch = ClipboardColorSwatch.swatch(for: item) {
-            ClipboardColorSwatchView(swatch: swatch, size: 12)
-                .fixedSize()
-            if swatch.addsHexLabel {
-                Text(swatch.hexLabel)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .fixedSize()
-                    .textSelection(.enabled)
-            }
-            Text("•")
-                .font(.system(size: 10))
-                .foregroundColor(.secondary.opacity(0.6))
-                .fixedSize()
-        }
-        Text("\(charCount) chars")
-            .font(.system(size: 10))
-            .foregroundColor(.secondary)
-            .lineLimit(1)
-        if lineCount > 1 {
-            Text("•")
-                .font(.system(size: 10))
-                .foregroundColor(.secondary.opacity(0.6))
-                .fixedSize()
-            Text("\(lineCount) lines")
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-        }
-    }
-
-    @ViewBuilder private var imageMetadata: some View {
-        if let displayImage {
-            let width = Int(displayImage.size.width)
-            let height = Int(displayImage.size.height)
-            Text("\(width) × \(height) px")
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-        }
-    }
-
-    @ViewBuilder private var fileMetadata: some View {
-        if let urls = item.content as? [URL] {
-            Text("\(urls.count) file\(urls.count == 1 ? "" : "s")")
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-        }
-    }
-
-    @ViewBuilder private var previewContent: some View {
-        if isMasked {
-            ScrollView {
-                maskedContent
-            }
-        } else if item.type == .text {
-            // A click here becomes a caret in the editor, which needs a real text view.
-            ClipboardTextView(
-                text: .constant(item.fullText),
-                isEditable: false,
-                fontSize: 11,
-                onPlainClick: { offset in onEdit(offset) },
-                onEscape: onReleaseKeyboard
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .help("Click the text to edit a copy of it (⌘E). Drag to select without editing.")
-        } else {
-            ScrollView {
-                unmaskedContent
-            }
-        }
-    }
-
-    private var maskedContent: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "eye.slash.fill")
-                .font(.system(size: 32))
-                .foregroundColor(.secondary)
-
-            Text("Sensitive content hidden")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            Button("Click to reveal", action: onReveal)
-                .buttonStyle(.borderless)
-                .font(.caption)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 20)
-    }
-
-    @ViewBuilder private var unmaskedContent: some View {
-        switch item.type {
-        case .text:
-            // Handled in `previewContent`, which gives text its own text view.
-            EmptyView()
-        case .image:
-            imagePreview
-            imageAssociatedText
-        case .file:
-            Text(item.fullText)
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .lineLimit(nil)
-        }
-    }
-
-    @ViewBuilder private var imagePreview: some View {
-        if let displayImage {
-            ZStack {
-                Image(nsImage: displayImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxHeight: 120)
-                    .background(Color.gray.opacity(0.1))
-                    .cornerRadius(4)
-
-                VStack {
-                    HStack {
-                        Spacer()
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 24, height: 24)
-                            .background(Circle().fill(Color.primary.opacity(0.7)))
-                    }
-                    Spacer()
-                }
-                .padding(6)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                showImageModal = true
-            }
-            .help("Click to view full size with zoom")
-            .sheet(isPresented: $showImageModal) {
-                ImageModalView(image: displayImage)
-            }
-        } else if isLoadingImage {
-            VStack(spacing: 8) {
-                ProgressView()
-                    .scaleEffect(0.8)
-                Text("Loading image...")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: 120)
-        } else {
-            VStack(spacing: 8) {
-                Image(systemName: "photo")
-                    .font(.system(size: 32))
-                    .foregroundColor(.secondary)
-                Text("Click to load image")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: 120)
-            .contentShape(Rectangle())
-            .onTapGesture(perform: onLoadImage)
-            .onAppear(perform: onLoadImage)
-        }
-    }
-
-    @ViewBuilder private var imageAssociatedText: some View {
-        if let associatedText = item.associatedText,
-           !associatedText.isEmpty {
-            Divider()
-                .padding(.vertical, 4)
-            Text("Text representation")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(.secondary)
-            Text(associatedText)
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .lineLimit(nil)
-        }
-    }
-
-    private var noteField: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "note.text")
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-
-            TextField("Add note...", text: $editingNote)
-                .textFieldStyle(PlainTextFieldStyle())
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .focused($isNoteFocused)
-                .onChange(of: editingNote) { newValue in
-                    if newValue.count > 100 {
-                        editingNote = String(newValue.prefix(100))
-                    }
-                }
-                .onSubmit {
-                    onSaveNote()
-                    isNoteFocused = false
-                }
-                .onChange(of: isNoteFocused) { focused in
-                    if !focused {
-                        onSaveNote()
-                    }
-                }
-
-            if editingNote.count > 70 {
-                Text("\(editingNote.count)/100")
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundColor(editingNote.count >= 100 ? .orange : .secondary)
-            }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(Color(NSColor.textBackgroundColor).opacity(0.5))
-        .cornerRadius(4)
-    }
-}
-
-/// The one line the popover gets to explain what an action just did to the history.
-///
-/// Shared by the editor, Copy Merged, Split and text recognition because each writes a row the user
-/// did not watch arrive, and they share the "that text was already here" case: the merger dedupes by
-/// content, so anything matching an existing clip moves it to the top instead of adding a second one.
-enum ClipboardActionStatus: Equatable {
-    case savedNew
-    case alreadyInHistory
-    case merged(count: Int, skipped: Int)
-    /// `moved` counts the pieces that matched a clip already in history, which moved to the top
-    /// instead of being added again. Without it a list with a repeated line produces fewer rows
-    /// than it has lines, with nothing on screen to say why.
-    case split(count: Int, moved: Int)
-    /// Text was read out of an image. The one action whose result the user could not see coming, so
-    /// the line says how much arrived and that nothing left the Mac to get it.
-    case recognizedText(lines: Int)
-    /// The recognition ran and found nothing readable, which is the ordinary answer for a photo or a
-    /// diagram. Not a failure, and worded so it does not read as one.
-    case noTextRecognized
-    case textRecognitionFailed
-    /// `copyToClipboard` returned false: the item had nothing left to write, or the pasteboard refused
-    /// it. Only the first leaves the clipboard as it was, so the message promises neither.
-    case nothingToPaste
-
-    var icon: String {
-        switch self {
-        case .savedNew:
-            return "checkmark.circle"
-        case .alreadyInHistory:
-            return "arrow.up.circle"
-        case .merged:
-            return "arrow.triangle.merge"
-        case .split:
-            return "arrow.triangle.branch"
-        case .recognizedText:
-            return "text.viewfinder"
-        case .noTextRecognized:
-            return "questionmark.circle"
-        case .textRecognitionFailed:
-            return "exclamationmark.triangle"
-        case .nothingToPaste:
-            return "exclamationmark.triangle"
-        }
-    }
-
-    var message: LocalizedStringKey {
-        switch self {
-        case .savedNew:
-            return "Saved as a new item. The original is unchanged."
-        case .alreadyInHistory:
-            return "That text was already in your history, so it moved to the top."
-        case .merged(let count, let skipped):
-            // The order is repeated here, not only in the action's title: the row that just
-            // appeared shows its first line alone, so top to bottom is the claim being made.
-            guard skipped > 0 else {
-                return "Merged \(count) items top to bottom. The originals are unchanged."
-            }
-            return "Merged \(count) items top to bottom. \(skipped) with no text were skipped."
-        case .split(let count, let moved):
-            // Where the pieces went is the claim being made: the first line is at the top, so the
-            // list now reads in the source's own order and pasting them in turn works.
-            guard moved > 0 else {
-                return "Split into \(count) items, first line at the top. The original is unchanged."
-            }
-            return "Split into \(count) items, first line at the top. \(moved) were already in your history."
-        case .recognizedText(let lines):
-            guard lines > 1 else {
-                return "Read 1 line of text on this Mac. The image is unchanged."
-            }
-            return "Read \(lines) lines of text on this Mac. The image is unchanged."
-        case .noTextRecognized:
-            return "No readable text in that image, so nothing was added."
-        case .textRecognitionFailed:
-            return "That image could not be read. Nothing was added."
-        case .nothingToPaste:
-            return "That item could not be copied, so nothing was pasted."
-        }
-    }
-}
-
-private struct ClipboardActionStatusBanner: View {
-    let status: ClipboardActionStatus
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: status.icon)
-                .font(.system(size: 10))
-                .foregroundColor(.accentColor)
-            Text(status.message)
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-            Spacer()
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 4)
-    }
-}
-
-/// Edits a copy of a text item. Takes over the whole popover: the preview pane is 259pt wide, and
-/// the list, the search field and the filter tabs all do nothing useful while an edit is open.
-private struct ClipboardTextEditorView: View {
-    let source: ClipboardItem
-    @Binding var text: String
-    let focusToken: Int
-    let caretOffset: Int?
-    let isRestoredDraft: Bool
-    let canSave: Bool
-    let onCancel: () -> Void
-    let onSave: () -> Void
-    let onSaveAndPaste: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            header
-            if isRestoredDraft {
-                restoredNotice
-            }
-            editor
-            footer
-        }
-        .padding(8)
-        .background(Color(NSColor.controlBackgroundColor))
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        // Escape reaches the text view, not the popover's key handler: the handler sits in a
-        // sibling branch of the view tree, so it only sees key equivalents. This is the path that
-        // actually cancels an edit; the handler's Escape case covers the case where it does see it.
-        .onExitCommand(perform: onCancel)
-    }
-
-    private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "square.and.pencil")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-            Text("Editing a copy")
-                .font(.caption)
-                .fontWeight(.semibold)
-
-            if source.isSensitive {
-                HStack(spacing: 3) {
-                    Image(systemName: "lock.fill")
-                    Text("Stays hidden")
-                }
-                .font(.system(size: 10))
-                .foregroundColor(.orange)
-            }
-
-            Spacer()
-
-            Button("Cancel", action: onCancel)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .font(.caption)
-                .help("Discard this edit (Esc)")
-
-            Button("Save & Paste ⌘⏎", action: onSaveAndPaste)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .font(.caption)
-                .disabled(!canSave)
-                .help("Save as a new item, then paste it into the app you came from")
-
-            Button("Save ⌘S", action: onSave)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .font(.caption)
-                .disabled(!canSave)
-                .help(canSave ? "Save as a new item" : "Change the text to save it as a new item")
-        }
-    }
-
-    private var restoredNotice: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "arrow.uturn.backward.circle")
-                .foregroundColor(.orange)
-            Text("Unsaved edit restored")
-            Spacer()
-        }
-        .font(.system(size: 10))
-        .foregroundColor(.secondary)
-    }
-
-    private var editor: some View {
-        ClipboardTextView(
-            text: $text,
-            isEditable: true,
-            fontSize: 12,
-            focusToken: focusToken,
-            caretOffset: caretOffset,
-            onEscape: onCancel
-        )
-        .padding(2)
-        .background(Color(NSColor.textBackgroundColor))
-        .cornerRadius(4)
-        .overlay(
-            RoundedRectangle(cornerRadius: 4)
-                .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var footer: some View {
-        HStack(spacing: 6) {
-            Text("\(text.count) chars")
-            Text("•")
-                .foregroundColor(.secondary.opacity(0.6))
-            Text("Enter adds a line. Saving keeps the original and adds a new item.")
-            Spacer()
-        }
-        .font(.system(size: 10))
-        .foregroundColor(.secondary)
-        .lineLimit(1)
-    }
-}
-
-/// The colour itself, drawn at whatever size the row or the preview has room for.
-///
-/// The border is not decoration: a swatch of `#FFFFFF` in light mode, or of `#1E1E1E` in dark, is
-/// otherwise the background with nothing to say where it starts and stops, and those are two of the
-/// colours people copy most. It is a semantic colour for the same reason everything else here is,
-/// so it stays visible in both appearances.
-struct ClipboardColorSwatchView: View {
-    let swatch: ClipboardColorSwatch
-    let size: CGFloat
-
-    private var corner: CGFloat { size <= 12 ? 2 : 3 }
-
-    var body: some View {
-        ZStack {
-            if swatch.isTranslucent {
-                checkerboard
-            }
-            swatch.color
-        }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: corner))
-        .overlay(
-            RoundedRectangle(cornerRadius: corner)
-                .stroke(Color.secondary.opacity(0.5), lineWidth: 0.5)
-        )
-        .accessibilityLabel("Colour \(swatch.hexLabel)")
-        .help("This clip is the colour \(swatch.hexLabel)")
-    }
-
-    /// Four squares, which at this size is all a checkerboard needs to be. Without it a colour at
-    /// 20% alpha and the same colour at 100% are the same swatch on a light background, and the
-    /// alpha is the part of `#RRGGBBAA` that a hex string is least readable about.
-    private var checkerboard: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Color(NSColor.textBackgroundColor)
-                Color.secondary.opacity(0.35)
-            }
-            HStack(spacing: 0) {
-                Color.secondary.opacity(0.35)
-                Color(NSColor.textBackgroundColor)
-            }
-        }
-    }
-}
-
-/// The icon of the app a clip was copied out of, resolved from the stored bundle identifier.
-///
-/// Only drawn for an item that recorded one, so an empty source costs no pixels at all. An app that
-/// is no longer installed keeps its place with a placeholder glyph rather than dropping out, for
-/// the reason `ExcludedAppRow` keeps its entry: the row still knows where the clip came from.
-struct ClipboardSourceAppIcon: View {
-    let bundleIdentifier: String
-    let size: CGFloat
-
-    private var app: ClipboardSourceApp {
-        ClipboardSourceAppCatalog.app(for: bundleIdentifier)
-    }
-
-    var body: some View {
-        Group {
-            if let icon = ClipboardSourceAppCatalog.icon(for: bundleIdentifier) {
-                Image(nsImage: icon)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-            } else {
-                Image(systemName: "questionmark.app.dashed")
-                    .font(.system(size: size))
-                    .foregroundColor(.secondary)
-            }
-        }
-        .frame(width: size, height: size)
-        .accessibilityLabel("Copied from \(app.name)")
-        .help(sourceHelp)
-    }
-
-    /// The polling limit is stated here rather than only in Settings, because this is where a user
-    /// meets the guess. A wrong app on a row is the failure this whole marker introduces, and a
-    /// tooltip that pretends otherwise would make it look like a bug in the app instead.
-    private var sourceHelp: String {
-        let name = app.name
-        if app.isInstalled {
-            return "Copied from \(name), as far as MacClipboard could tell: the app in front when the clipboard changed"
-        }
-        return "Copied from \(name), which is no longer installed"
-    }
-}
-
-struct ClipboardItemRow: View {
-    let item: ClipboardItem
-    let isSelected: Bool
-    let isMultiSelected: Bool
-    let isRevealed: Bool
-    let onSelect: () -> Void
-    let onCopy: () -> Void
-    let onToggleFavorite: () -> Void
-    let onToggleMultiSelect: () -> Void
-    let onToggleReveal: () -> Void
-    let timeAgoText: String
-    /// Describes the whole multi-selection, not this row: right-clicking anywhere in the list is
-    /// how the action is reached, and the title says which items it would take.
-    let mergeActionTitle: String
-    let canCopyMerged: Bool
-    let onCopyMerged: () -> Void
-    /// Describes the selected item, not this row, for the same reason `mergeActionTitle` describes
-    /// the selection: a right click does not move the cursor, and the title says which item it
-    /// would take.
-    let splitActionTitle: String
-    let canSplit: Bool
-    let onSplit: () -> Void
-
-    private var shouldMask: Bool {
-        item.isSensitive && !isRevealed
-    }
-
-    private var displayText: String {
-        if shouldMask {
-            // Show note as hint for hidden items (first 40 chars)
-            if let note = item.note, !note.isEmpty {
-                let hint = String(note.prefix(40))
-                return "••• \(hint)"
-            }
-            return "••••••••••••"
-        }
-        return item.previewText
-    }
-
-    /// Derived here rather than carried on the item: the parse is bounded by
-    /// `ClipboardColorSwatch.maxLength`, and the list is a `LazyVStack`, so only the rows on screen
-    /// ever run it.
-    private var colorSwatch: ClipboardColorSwatch? {
-        ClipboardColorSwatch.swatch(for: item)
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            // Every row shows what it holds. The first ten used to show their position instead,
-            // which was the label on the 0-9 shortcut; with that gone the digit said nothing, and it
-            // cost the ten newest images the thumbnail every other image row gets.
-            if item.type == .image, !shouldMask, item.isImageLoaded, let image = item.content as? NSImage {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 20, height: 20)
-                    .clipShape(RoundedRectangle(cornerRadius: 3))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 3)
-                            .stroke(Color.secondary.opacity(0.3), lineWidth: 0.5)
-                    )
-            } else if shouldMask {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 12))
-                    .foregroundColor(.orange)
-                    .frame(width: 20, height: 20)
-            } else if let colorSwatch {
-                // After the mask, never before it: the swatch is content, and a hidden clip gives
-                // away nothing about what it holds until it is revealed.
-                ClipboardColorSwatchView(swatch: colorSwatch, size: 14)
-                    .frame(width: 20, height: 20)
-            } else {
-                Image(systemName: iconName)
-                    .font(.system(size: 12))
-                    .foregroundColor(iconColor)
-                    .frame(width: 20, height: 20)
-            }
-
-            // Content preview
-            VStack(alignment: .leading, spacing: 1) {
-                Text(displayText)
-                    .font(.system(.callout, design: .default))
-                    .lineLimit(1)
-                    .foregroundColor(shouldMask ? .secondary : .primary)
-
-                HStack(spacing: 4) {
-                    // First, and ahead of the time: scanning a long history for "the thing I copied
-                    // out of Slack" is what this is for, and an icon answers that before any text
-                    // in the row does. Shown whether or not the item is masked, like the formatting
-                    // and read-from-an-image markers beside it, because where a clip came from is
-                    // not its content and gives nothing about it away.
-                    if let sourceBundleIdentifier = item.sourceBundleIdentifier {
-                        ClipboardSourceAppIcon(bundleIdentifier: sourceBundleIdentifier, size: 10)
-                    }
-                    Text(timeAgoText)
-                    if item.note != nil && !(item.note?.isEmpty ?? true) {
-                        Image(systemName: "note.text")
-                            .font(.system(size: 8))
-                    }
-                    // Shown whether or not the item is masked: formatting is a property of how the
-                    // clip was copied, not of its content, so it gives nothing away.
-                    if item.carriesFormatting {
-                        Image(systemName: "textformat")
-                            .font(.system(size: 8))
-                            .accessibilityLabel("Keeps its formatting")
-                    }
-                    // Same rule, and the same reason it is in the row rather than only in the
-                    // preview: a clip nobody copied should say so where it is first seen.
-                    if item.isRecognizedText {
-                        Image(systemName: "text.viewfinder")
-                            .font(.system(size: 8))
-                            .accessibilityLabel("Read from an image")
-                    }
-                    // Show Auto/PWD badges only when item is masked
-                    if item.isAutoSensitive && shouldMask {
-                        Text("Auto")
-                            .font(.system(size: 8, weight: .medium))
-                            .foregroundColor(.orange)
-                            .padding(.horizontal, 3)
-                            .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.15))
-                            .cornerRadius(2)
-                    }
-                    if item.isPasswordLike && shouldMask {
-                        Text("PWD")
-                            .font(.system(size: 8, weight: .medium))
-                            .foregroundColor(.purple)
-                            .padding(.horizontal, 3)
-                            .padding(.vertical, 1)
-                            .background(Color.purple.opacity(0.15))
-                            .cornerRadius(2)
-                    }
-                }
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-            }
-
-            Spacer()
-
-            // Star button (visible when favorited or selected)
-            Button(action: onToggleFavorite) {
-                Image(systemName: item.isFavorite ? "star.fill" : "star")
-                    .font(.system(size: 10))
-                    .foregroundColor(item.isFavorite ? .yellow : .secondary)
-            }
-            .buttonStyle(PlainButtonStyle())
-            .opacity(item.isFavorite || isSelected ? 1 : 0)
-            .animation(.easeInOut(duration: 0.2), value: isSelected)
-            .animation(.easeInOut(duration: 0.2), value: item.isFavorite)
-            .accessibilityLabel(item.isFavorite ? "Remove from favorites" : "Add to favorites")
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .background(
-            Group {
-                if isMultiSelected {
-                    Color.orange.opacity(0.3)
-                } else if isSelected {
-                    Color.accentColor.opacity(0.2)
-                } else {
-                    Color.clear
-                }
-            }
-        )
-        .overlay(
-            // Show checkmark for multi-selected items
-            Group {
-                if isMultiSelected {
-                    HStack {
-                        Spacer()
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundColor(.orange)
-                            .padding(.trailing, 4)
-                    }
-                }
-            }
-        )
-        .cornerRadius(3)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            // Cmd+Click for multi-select, regular click for single select
-            if NSEvent.modifierFlags.contains(.command) {
-                onToggleMultiSelect()
-            } else {
-                onSelect()
-            }
-        }
-        .onTapGesture(count: 2) {
-            // Double click: select and paste
-            onSelect()
-            onCopy()
-        }
-        .contextMenu {
-            // Deliberately not a right-click menu of everything a row can do. The list is driven
-            // by keys and the preview pane already carries the per-item actions; these two are here
-            // because they have no other home, and because both belong to what is selected rather
-            // than to the row that was clicked. Their titles say so, and only one of them is ever
-            // available: a multi-selection is Copy Merged's, anything else is Split's.
-            //
-            // The shortcuts are here to be *read*. A key equivalent on a contextual menu item is
-            // only live while that menu is open, so what makes ⌘M and ⌘⇧M work over the list is
-            // `handleKeyEvent`, as it is for every other key in the popover: do not delete that
-            // case in the belief that these two lines have taken it over. They earn their place
-            // because a menu entry is where a user meets the action, and an action nobody knows has
-            // a shortcut is an action nobody stops using the menu for.
-            Button(mergeActionTitle, action: onCopyMerged)
-                .keyboardShortcut("m", modifiers: .command)
-                .disabled(!canCopyMerged)
-            Button(splitActionTitle, action: onSplit)
-                .keyboardShortcut("m", modifiers: [.command, .shift])
-                .disabled(!canSplit)
-        }
-    }
-    
-    private var iconName: String {
-        switch item.type {
-        case .text:
-            return "doc.text"
-        case .image:
-            return "photo"
-        case .file:
-            return "doc"
-        }
-    }
-    
-    private var iconColor: Color {
-        switch item.type {
-        case .text:
-            return .blue
-        case .image:
-            return .green
-        case .file:
-            return .orange
-        }
-    }
-}
-
-// MARK: - Key Event Handler
-
-/// Plain monospaced text, read-only for the preview and editable for the copy editor.
-///
-/// AppKit rather than `Text` and `TextEditor` because a click in the preview has to become a caret
-/// at the same character in the editor, and neither SwiftUI view can report or set a caret.
-struct ClipboardTextView: NSViewRepresentable {
-    @Binding var text: String
-    let isEditable: Bool
-    let fontSize: CGFloat
-    /// Bump to take first responder. Applied together with `caretOffset`, so opening the editor and
-    /// returning to it after the discard alert both put the caret where they should.
-    var focusToken: Int = 0
-    /// UTF-16 offset for the caret, or nil to leave the selection alone.
-    var caretOffset: Int?
-    /// Read-only mode: a click that selected nothing, with the character index it landed on.
-    var onPlainClick: ((Int) -> Void)?
-    var onEscape: (() -> Void)?
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text)
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let textView = CallbackTextView()
-        textView.delegate = context.coordinator
-        textView.string = text
-        // Wired here as well as in `updateNSView`: a click can arrive before SwiftUI's first update.
-        textView.onPlainClick = onPlainClick
-        textView.onEscape = onEscape
-        textView.isEditable = isEditable
-        textView.isSelectable = true
-        textView.isRichText = false
-        textView.allowsUndo = isEditable
-        textView.drawsBackground = false
-        textView.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        textView.textContainerInset = NSSize(width: 2, height: 3)
-
-        // A clip is data. Curly quotes, an em dash, or a corrected spelling would change what the
-        // user pastes, so every automatic substitution stays off.
-        textView.isAutomaticQuoteSubstitutionEnabled = false
-        textView.isAutomaticDashSubstitutionEnabled = false
-        textView.isAutomaticTextReplacementEnabled = false
-        textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.isContinuousSpellCheckingEnabled = false
-        textView.isGrammarCheckingEnabled = false
-
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.minSize = .zero
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-
-        let scrollView = NSScrollView()
-        scrollView.documentView = textView
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        return scrollView
-    }
-
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        guard let textView = scrollView.documentView as? CallbackTextView else { return }
-
-        textView.onPlainClick = onPlainClick
-        textView.onEscape = onEscape
-        textView.isEditable = isEditable
-
-        if textView.string != text {
-            textView.string = text
-        }
-
-        guard context.coordinator.appliedFocusToken != focusToken else { return }
-        context.coordinator.appliedFocusToken = focusToken
-        guard isEditable else { return }
-
-        let offset = caretOffset
-        func takeFocus() {
-            textView.window?.makeFirstResponder(textView)
-            guard let offset else { return }
-            let clamped = min(max(0, offset), (textView.string as NSString).length)
-            textView.setSelectedRange(NSRange(location: clamped, length: 0))
-            textView.scrollRangeToVisible(NSRange(location: clamped, length: 0))
-        }
-
-        DispatchQueue.main.async { takeFocus() }
-        // A popover that has just opened hands first responder around for a moment (the key handler
-        // claims it in `viewDidMoveToWindow`), so a restored draft needs a second go. Skipped once
-        // the editor holds it, which also means a caret the user has since moved is left alone.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            guard textView.window?.firstResponder !== textView else { return }
-            takeFocus()
-        }
-    }
-
-    final class Coordinator: NSObject, NSTextViewDelegate {
-        private let text: Binding<String>
-        var appliedFocusToken: Int?
-
-        init(text: Binding<String>) {
-            self.text = text
-        }
-
-        func textDidChange(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView else { return }
-            text.wrappedValue = textView.string
-        }
-    }
-}
-
-/// Whether a finished click in the read-only preview should open the editor.
-struct ClipboardPreviewClick {
-    /// An empty selection is what separates a plain click from a drag, a double click (selects a
-    /// word) and a triple click (selects a paragraph); all of those are someone selecting text to
-    /// copy, so they stay in the preview. A modified click is a selection gesture too.
-    ///
-    /// The click count is deliberately not part of this: a synthetic click can report 0.
-    static func opensEditor(selectionLength: Int, modifiers: NSEvent.ModifierFlags) -> Bool {
-        guard selectionLength == 0 else { return false }
-        return modifiers.isDisjoint(with: [.command, .shift, .option, .control])
-    }
-}
-
-final class CallbackTextView: NSTextView {
-    var onPlainClick: ((Int) -> Void)?
-    var onEscape: (() -> Void)?
-
-    override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-
-        // NSTextView tracks the drag inside super, so this returns once the click is finished and
-        // `selectedRange` tells us whether it was a click or a selection.
-        super.mouseDown(with: event)
-
-        guard let onPlainClick,
-              ClipboardPreviewClick.opensEditor(
-                selectionLength: selectedRange().length,
-                modifiers: event.modifierFlags
-              ) else { return }
-
-        let index = characterIndexForInsertion(at: point)
-        DispatchQueue.main.async { onPlainClick(index) }
-    }
-
-    override func keyDown(with event: NSEvent) {
-        // Escape is bound to `complete:` in a text view, not to `cancelOperation:`, so it has to be
-        // caught here to mean "leave the editor".
-        if event.keyCode == 53, let onEscape {
-            onEscape()
-            return
-        }
-        super.keyDown(with: event)
-    }
-}
-
-/// The search field, as an `NSTextField` of the app's own rather than SwiftUI's `TextField`.
-///
-/// Two things are needed that `TextField` plus `@FocusState` cannot give, and both are about the gap
-/// between asking for focus and having it. `@FocusState` flips the instant it is assigned while
-/// AppKit moves first responder a runloop pass later, and `KeyEventView.performKeyEquivalent` sees
-/// every key in the window throughout that gap:
-///
-/// - **It says when it actually holds the keyboard** (`onKeyboardChange`), so `handleKeyEvent` knows
-///   whether a key is still its to claim. Reading the *intent* instead is what dropped a letter out
-///   of every fast-typed search.
-/// - **It takes focus with the caret at the end**, where `NSTextField` would select its whole
-///   contents. Selecting was why the old code had to write the first character 20 ms *after*
-///   focusing, and that delayed write then overwrote whatever the field had received by then.
-///
-/// Everything else about the keyboard stays where it was: Enter, Escape, Tab and the arrows all
-/// reach `handleKeyEvent` through `performKeyEquivalent` whether this field has focus or not, so it
-/// deliberately implements none of them.
-struct ClipboardSearchField: NSViewRepresentable {
-    @Binding var text: String
-    let placeholder: String
-    /// What the app wants. The field takes first responder to match it, and gives it up when it
-    /// goes false and the field is still the one holding it.
-    let isFocused: Bool
-    let onKeyboardChange: (Bool) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text)
-    }
-
-    func makeNSView(context: Context) -> FocusReportingTextField {
-        let field = FocusReportingTextField()
-        field.delegate = context.coordinator
-        field.isBordered = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.font = .preferredFont(forTextStyle: .body)
-        field.cell?.usesSingleLineMode = true
-        field.cell?.wraps = false
-        field.cell?.isScrollable = true
-        field.cell?.lineBreakMode = .byTruncatingTail
-        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        return field
-    }
-
-    func updateNSView(_ field: FocusReportingTextField, context: Context) {
-        context.coordinator.text = $text
-        field.placeholderString = placeholder
-        field.onKeyboardChange = onKeyboardChange
-
-        if field.stringValue != text {
-            field.stringValue = text
-            // Only a write from outside the field reaches here: the key handler appending to a
-            // search being typed, or a reset. Both belong at the end. What the user types into the
-            // field arrives through the delegate, where `stringValue` already matches.
-            moveCaretToEnd(field)
-        }
-
-        syncFirstResponder(field)
-    }
-
-    private func syncFirstResponder(_ field: FocusReportingTextField) {
-        // Recorded on the field, not just captured below: this struct is rebuilt on every update, so
-        // a block scheduled by an earlier one would otherwise act on a wish that has since changed
-        // and take the keyboard away from a search that has started again in the meantime.
-        field.desiredFocus = isFocused
-
-        guard (field.currentEditor() != nil) != isFocused else { return }
-
-        // Asynchronously, because a responder change during a SwiftUI update is a change to the view
-        // tree in the middle of building it.
-        DispatchQueue.main.async {
-            guard let window = field.window else { return }
-
-            if field.desiredFocus {
-                guard field.currentEditor() == nil else { return }
-                window.makeFirstResponder(field)
-                moveCaretToEnd(field)
-            } else if field.currentEditor() != nil {
-                // Only while this field is still the one holding the keyboard. The note field may
-                // have taken it in the meantime, and resigning then would pull it back out from
-                // under the note. Handing it to nobody is enough: the list's keys arrive through
-                // `performKeyEquivalent`, which does not care who the first responder is.
-                window.makeFirstResponder(nil)
-            }
-        }
-    }
-
-    private func moveCaretToEnd(_ field: FocusReportingTextField) {
-        guard let editor = field.currentEditor() else { return }
-        editor.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
-    }
-
-    class Coordinator: NSObject, NSTextFieldDelegate {
-        var text: Binding<String>
-
-        init(text: Binding<String>) {
-            self.text = text
-        }
-
-        func controlTextDidChange(_ notification: Notification) {
-            guard let field = notification.object as? NSTextField else { return }
-            text.wrappedValue = field.stringValue
-        }
-    }
-}
-
-/// An `NSTextField` that reports holding and losing the keyboard.
-///
-/// `becomeFirstResponder` is the earliest point at which the field is the one being typed into, and
-/// `textDidEndEditing` the point at which it stops being: between them the field editor is installed
-/// and every key goes there. The reports are dispatched rather than sent inline because both are
-/// called from inside AppKit's responder machinery, and their readers are SwiftUI state.
-class FocusReportingTextField: NSTextField {
-    var onKeyboardChange: ((Bool) -> Void)?
-    /// Whether the view above wants this field focused, as of its last update.
-    var desiredFocus = false
-
-    override func becomeFirstResponder() -> Bool {
-        let became = super.becomeFirstResponder()
-        if became { scheduleKeyboardReport() }
-        return became
-    }
-
-    override func textDidEndEditing(_ notification: Notification) {
-        super.textDidEndEditing(notification)
-        scheduleKeyboardReport()
-    }
-
-    /// Reports what is true when the report runs rather than what was true when it was scheduled.
-    /// One responder change can overtake another, and a stale report would put the keyboard back in
-    /// a field the user has already left.
-    private func scheduleKeyboardReport() {
-        let report = onKeyboardChange
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            report?(self.currentEditor() != nil)
-        }
-    }
-}
-
-struct KeyEventHandler: NSViewRepresentable {
-    /// Bump to make the handler take first responder back. Needed when a text editor that held it
-    /// has been removed from the hierarchy, which leaves nothing listening for arrows or Enter.
-    let focusToken: Int
-    let onKeyEvent: (NSEvent) -> Bool
-
-    func makeNSView(context: Context) -> NSView {
-        let view = KeyEventView()
-        view.onKeyEvent = onKeyEvent
-        view.focusToken = focusToken
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        guard let keyView = nsView as? KeyEventView else { return }
-        keyView.onKeyEvent = onKeyEvent
-
-        guard keyView.focusToken != focusToken else { return }
-        keyView.focusToken = focusToken
-        DispatchQueue.main.async {
-            keyView.window?.makeFirstResponder(keyView)
-        }
-    }
-}
-
-class KeyEventView: NSView {
-    var onKeyEvent: ((NSEvent) -> Bool)?
-    var focusToken = 0
-
-    override var acceptsFirstResponder: Bool { 
-        return true 
-    }
-    
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        
-        // Ensure this view can receive key events
-        DispatchQueue.main.async {
-            self.window?.makeFirstResponder(self)
-        }
-    }
-    
-    override func becomeFirstResponder() -> Bool {
-        return super.becomeFirstResponder()
-    }
-    
-    override func keyDown(with event: NSEvent) {
-        if let handler = onKeyEvent, handler(event) {
-            return
-        }
-        super.keyDown(with: event)
-    }
-    
-    // Handle events that might not reach keyDown
-    override func flagsChanged(with event: NSEvent) {
-        super.flagsChanged(with: event)
-    }
-    
-    // Ensure we can handle key events
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if let handler = onKeyEvent, handler(event) {
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
-    }
-}
-
-struct ImageModalView: View {
-    let image: NSImage
-    @Environment(\.dismiss) private var dismiss
-    @State private var scale: CGFloat = 1.0
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
-    @State private var lastScale: CGFloat = 1.0
-    
-    var body: some View {
-        VStack(spacing: 0) {
-            // Header with controls
-            HStack {
-                Text("Image Preview - Zoom: \(String(format: "%.1f", scale))x")
-                    .font(.headline)
-                    .foregroundColor(.primary)
-                
-                Spacer()
-                
-                Button("Zoom In") {
-                    withAnimation(.spring()) {
-                        scale = min(scale * 1.5, 10.0)
-                    }
-                }
-                .buttonStyle(.bordered)
-                
-                Button("Zoom Out") {
-                    withAnimation(.spring()) {
-                        scale = max(scale / 1.5, 0.1)
-                    }
-                }
-                .buttonStyle(.bordered)
-                
-                Button("Reset") {
-                    withAnimation(.spring()) {
-                        scale = 1.0
-                        offset = .zero
-                        lastOffset = .zero
-                        lastScale = 1.0
-                    }
-                }
-                .buttonStyle(.bordered)
-                
-                Button("Fit") {
-                    withAnimation(.spring()) {
-                        let maxWidth: CGFloat = 500
-                        let maxHeight: CGFloat = 350
-                        let imageAspect = image.size.width / image.size.height
-                        let viewAspect = maxWidth / maxHeight
-                        
-                        if imageAspect > viewAspect {
-                            scale = maxWidth / image.size.width
-                        } else {
-                            scale = maxHeight / image.size.height
-                        }
-                        offset = .zero
-                        lastOffset = .zero
-                        lastScale = scale
-                    }
-                }
-                .buttonStyle(.bordered)
-                
-                Button("Close") {
-                    dismiss()
-                }
-                .buttonStyle(.bordered)
-            }
-            .padding()
-            .background(Color(NSColor.controlBackgroundColor))
-            
-            // Image view with improved zoom
-            GeometryReader { geometry in
-                ZStack {
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .scaleEffect(scale)
-                        .offset(offset)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .contentShape(Rectangle()) // Constrain gesture area to frame bounds
-                .background(Color.gray.opacity(0.1))
-                .gesture(
-                        SimultaneousGesture(
-                            // Magnification gesture
-                            MagnificationGesture()
-                                .onChanged { value in
-                                    let newScale = lastScale * value
-                                    scale = max(0.1, min(newScale, 10.0))
-                                }
-                                .onEnded { value in
-                                    lastScale = scale
-                                },
-                            
-                            // Drag gesture
-                            DragGesture()
-                                .onChanged { value in
-                                    offset = CGSize(
-                                        width: lastOffset.width + value.translation.width,
-                                        height: lastOffset.height + value.translation.height
-                                    )
-                                }
-                                .onEnded { _ in
-                                    lastOffset = offset
-                                }
-                        )
-                    )
-                    .onTapGesture(count: 2) {
-                        withAnimation(.spring()) {
-                            if scale > 1.0 {
-                                scale = 1.0
-                                offset = .zero
-                                lastOffset = .zero
-                                lastScale = 1.0
-                            } else {
-                                scale = 2.0
-                                lastScale = 2.0
-                            }
-                        }
-                    }
-                    .onTapGesture(count: 1) {
-                        Logging.debug("Image tapped - current scale: \(scale)")
-                    }
-            }
-        }
-        .frame(minWidth: 700, minHeight: 500)
-        .background(Color(NSColor.windowBackgroundColor))
-    }
-}
-
 private struct ProjectTitleLink: View {
     @State private var hovering = false
     var body: some View {
@@ -3745,7 +1644,7 @@ private struct ProjectTitleLink: View {
         }) {
             HStack(spacing: 4) {
                 Text("MacClipboard")
-                    .font(.headline)
+                    .font(.system(.headline, design: .rounded))
                     .foregroundColor(.primary)
                 Image(systemName: "arrow.up.right.square")
                     .font(.caption)
@@ -3762,190 +1661,71 @@ private struct ProjectTitleLink: View {
     }
 }
 
-extension Character {
-    var isPrintableASCII: Bool {
-        guard let asciiValue = self.asciiValue else { return false }
-        return asciiValue >= 32 && asciiValue <= 126
+/// A header action: a glyph on a 24 pt round target that lights up under the pointer.
+struct HeaderIconButton: View {
+    let systemName: String
+    var isActive = false
+    let label: LocalizedStringKey
+    let help: LocalizedStringKey
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                .frame(width: 24, height: 24)
+                .background(Circle().fill(Color.primary.opacity(isHovered ? 0.08 : 0)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .accessibilityLabel(label)
+        .help(help)
     }
 }
 
-private struct ClipboardEmptyStateView: View {
-    let selectedFilter: FilterTab
-    /// "Copy something to get started" is wrong advice while capture is off: copying something
-    /// would change nothing. The banner above says the same thing, but this is the part of the
-    /// popover a user with no history is actually reading.
-    let isCapturePaused: Bool
+/// A filter tab and how many clips it holds; the selected one sits on a highlight that slides.
+private struct FilterPill: View {
+    let tab: FilterTab
+    let count: Int
+    let isSelected: Bool
+    let highlight: Namespace.ID
+    let action: () -> Void
 
     var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: iconName)
-                .font(.system(size: 48))
-                .foregroundColor(.secondary)
-
-            Text(titleKey)
-                .font(.title2)
-                .foregroundColor(.secondary)
-
-            Text(subtitleKey)
-                .font(.body)
-                .foregroundColor(Color.secondary)
-
-            if let shortcutKey {
-                Text(shortcutKey)
-                    .font(.caption)
-                    .foregroundColor(.secondary.opacity(0.7))
-                    .padding(.top, 4)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(tab.titleKey)
+                Text(verbatim: "\(count)")
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var iconName: String {
-        if isCapturePaused, selectedFilter == .all {
-            return "pause.circle"
-        }
-
-        switch selectedFilter {
-        case .all:
-            return "doc.on.clipboard"
-        case .favorites:
-            return "star"
-        case .images:
-            return "photo"
-        case .hidden:
-            return "eye.slash"
-        }
-    }
-
-    private var titleKey: LocalizedStringKey {
-        if isCapturePaused, selectedFilter == .all {
-            return "Capture is paused"
-        }
-
-        switch selectedFilter {
-        case .all:
-            return "No clipboard history"
-        case .favorites:
-            return "No favorites"
-        case .images:
-            return "No images"
-        case .hidden:
-            return "No hidden items"
-        }
-    }
-
-    private var subtitleKey: LocalizedStringKey {
-        if isCapturePaused, selectedFilter == .all {
-            return "Resume capture to start saving copies again"
-        }
-
-        switch selectedFilter {
-        case .all:
-            return "Copy something to get started"
-        case .favorites:
-            return "Star items to keep them permanently — favorites are never auto-deleted"
-        case .images:
-            return "Copy an image to see it here"
-        case .hidden:
-            return "Mark items as sensitive to hide them"
-        }
-    }
-
-    private var shortcutKey: LocalizedStringKey? {
-        switch selectedFilter {
-        case .all:
-            return nil
-        case .favorites:
-            return "⌘D to toggle favorite"
-        case .images:
-            return "⌘Z to zoom images"
-        case .hidden:
-            return "⌘H to toggle sensitive"
-        }
-    }
-}
-
-private struct ShortcutReferenceView: View {
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                ShortcutReferenceSection(title: "Global", shortcuts: [
-                    (UserPreferencesManager.shared.globalHotkey.compactDisplayString, "Open clipboard"),
-                ])
-
-                ShortcutReferenceSection(title: "Navigation", shortcuts: [
-                    ("↑ / ↓", "Navigate items"),
-                    ("⌥↑", "Scroll to top"),
-                    ("← / →", "Switch filter tabs"),
-                    ("Tab", "Focus search"),
-                    ("Any letter or digit", "Start searching"),
-                ])
-
-                ShortcutReferenceSection(title: "Actions", shortcuts: [
-                    ("Enter", "Paste selected item"),
-                    ("⇧⏎", "Paste without formatting"),
-                    ("⌘E", "Edit a copy of a text item"),
-                    ("⌘D", "Toggle favorite"),
-                    ("⌘H", "Toggle sensitive"),
-                    ("⌘V", "Reveal sensitive item"),
-                    ("⌘N", "Focus note field"),
-                    ("⌘R", "Read the text in an image, on this Mac"),
-                    ("⌘Z", "Full-size image preview"),
-                    ("⌘-click", "Add an item to the selection"),
-                    ("⌘↑↓ / ⇧↑↓", "Extend the selection up or down"),
-                    ("⌘M", "Copy the selection merged, top to bottom"),
-                    ("⌘⇧M", "Split the selected item into one item per line"),
-                    ("⌘⌫", "Delete item(s)"),
-                    ("⌘F", "Toggle favorites filter"),
-                    ("⌘/", "Show shortcuts"),
-                    ("Esc", "Close / unfocus"),
-                ])
-
-                ShortcutReferenceSection(title: "While editing a copy", shortcuts: [
-                    ("⌘S", "Save as a new item"),
-                    ("⌘⏎", "Save as a new item and paste it"),
-                    ("Esc", "Cancel the edit"),
-                ])
-            }
-            .padding(12)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(NSColor.controlBackgroundColor))
-    }
-}
-
-private struct ShortcutReferenceSection: View {
-    let title: LocalizedStringKey
-    let shortcuts: [(key: String, action: LocalizedStringKey)]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.caption)
-                .fontWeight(.semibold)
-                .foregroundColor(.secondary)
-
-            ForEach(shortcuts, id: \.key) { key, action in
-                HStack {
-                    Text(key)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundColor(.accentColor)
-                        .frame(width: 100, alignment: .trailing)
-
-                    Text(action)
-                        .font(.caption)
-                        .foregroundColor(.primary)
-
-                    Spacer()
+            .font(.system(.callout, design: .rounded).weight(.medium))
+            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(Color.accentColor.opacity(0.15))
+                        .matchedGeometryEffect(id: "selectedFilter", in: highlight)
                 }
             }
+            .contentShape(Capsule())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(tab.titleKey))
+        .accessibilityValue(Text(verbatim: "\(count)"))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
+#if DEBUG
 #Preview {
-    ContentView(
-        clipboardMonitor: ClipboardMonitor(),
-        menuBarController: MenuBarController(clipboardMonitor: ClipboardMonitor())
-    )
+    let fixture = PreviewFixtures.make()
+    return ContentView(clipboardMonitor: fixture.monitor, host: PreviewPopoverHost(), userPreferences: fixture.preferences)
 }
+#endif

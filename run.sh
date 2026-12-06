@@ -69,30 +69,21 @@ fi
 # Build the app
 make dev
 
-# Get the correct build path (prefer Build over Index.noindex)
+# This project's own Debug product, asked for with the options `make dev` built it with: a search of
+# DerivedData can pick up another checkout's build.
+if ! BUILD_SETTINGS=$(xcodebuild -project MacClipboard.xcodeproj -scheme MacClipboard -configuration Debug \
+    -destination 'platform=macOS' -showBuildSettings -packageAuthorizationProvider netrc 2>/dev/null); then
+    echo "❌ xcodebuild could not report the build settings"
+    exit 1
+fi
+PRODUCTS_DIR=$(printf '%s\n' "$BUILD_SETTINGS" | awk -F' = ' '!found && $1 ~ /^ *BUILT_PRODUCTS_DIR$/ { print $2; found = 1 }')
 BUILD_PATH=""
-
-# First try the Build directory (most reliable)
-for dir in $(find ~/Library/Developer/Xcode/DerivedData -name "MacClipboard-*" -type d 2>/dev/null); do
-    if [ -f "$dir/Build/Products/Debug/MacClipboard.app/Contents/MacOS/MacClipboard" ]; then
-        BUILD_PATH="$dir/Build/Products/Debug/MacClipboard.app"
-        break
-    fi
-done
-
-# Fallback to any MacClipboard.app with valid executable
-if [ -z "$BUILD_PATH" ]; then
-    for app in $(find ~/Library/Developer/Xcode/DerivedData -name "MacClipboard.app" -type d 2>/dev/null); do
-        if [ -f "$app/Contents/MacOS/MacClipboard" ]; then
-            BUILD_PATH="$app"
-            break
-        fi
-    done
+if [ -n "$PRODUCTS_DIR" ] && [ -f "$PRODUCTS_DIR/MacClipboard.app/Contents/MacOS/MacClipboard" ]; then
+    BUILD_PATH="$PRODUCTS_DIR/MacClipboard.app"
 fi
 
 if [ -z "$BUILD_PATH" ]; then
-    echo "❌ MacClipboard.app not found in DerivedData"
-    echo "Please run 'make dev' first to build the app"
+    echo "❌ No MacClipboard.app in ${PRODUCTS_DIR:-the products folder the build settings name}"
     exit 1
 fi
 

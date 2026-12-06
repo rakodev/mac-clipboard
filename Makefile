@@ -1,6 +1,6 @@
 # Makefile for MacClipboard
 
-.PHONY: all build dev clean install run release help
+.PHONY: all build dev test clean install run release help
 
 # Default target
 all: build
@@ -13,14 +13,18 @@ build:
 # Build for development (use ./run.sh for full dev workflow with signing)
 dev:
 	@echo "🔧 Building debug version..."
-	@xcodebuild -project MacClipboard.xcodeproj -scheme MacClipboard -configuration Debug build
+	@xcodebuild -project MacClipboard.xcodeproj -scheme MacClipboard -configuration Debug -destination 'platform=macOS' -packageAuthorizationProvider netrc build
 	@echo "✅ Debug build completed!"
+
+# Run the tests. Every store they open lives in a temporary folder, so this is safe at any time.
+test:
+	@xcodebuild test -project MacClipboard.xcodeproj -scheme MacClipboard -destination 'platform=macOS' -packageAuthorizationProvider netrc
 
 # Clean build artifacts
 clean:
 	@echo "🧹 Cleaning build artifacts..."
 	@rm -rf build/
-	@rm -rf DerivedData/
+	@xcodebuild clean -project MacClipboard.xcodeproj -scheme MacClipboard -configuration Debug -destination 'platform=macOS' -packageAuthorizationProvider netrc -quiet
 	@echo "✅ Clean completed!"
 
 # Build, sign, notarize, and create a GitHub release
@@ -54,9 +58,10 @@ help:
 	@echo "Available targets:"
 	@echo "  build    - Build for release distribution"
 	@echo "  dev      - Build debug version only"
+	@echo "  test     - Run the test suite"
 	@echo "  run      - Build, sign, and run (recommended for development)"
 	@echo "  release  - Build, sign, notarize, and create GitHub release"
-	@echo "  clean    - Clean build artifacts"
+	@echo "  clean    - Delete build/ (the last release's ZIP and DMG too) and the Debug build"
 	@echo "  install  - Check and install dependencies"
 	@echo "  help     - Show this help message"
 	@echo ""

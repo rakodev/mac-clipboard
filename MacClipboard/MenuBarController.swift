@@ -37,6 +37,24 @@ final class ClipboardEditDraftStore {
     }
 }
 
+/// What the popover asks of `MenuBarController`, so previews and snapshot tests can stand in for it
+/// with no status item, hotkey or app to return to.
+protocol PopoverHost: AnyObject {
+    var permissionManager: PermissionManager { get }
+    var editDraft: ClipboardEditDraftStore { get }
+    var isGlobalHotkeyUnavailable: Bool { get }
+    var isGlobalHotkeyUnavailablePublisher: Published<Bool>.Publisher { get }
+    func showSettings()
+    func hidePopover()
+    func updatePopoverSize(to size: NSSize)
+    func hidePopoverAndActivatePreviousApp()
+    func schedulePasteAfterActivation()
+}
+
+extension MenuBarController: PopoverHost {
+    var isGlobalHotkeyUnavailablePublisher: Published<Bool>.Publisher { $isGlobalHotkeyUnavailable }
+}
+
 class MenuBarController: NSObject, ObservableObject {
     /// Not `@Published`: nothing observes it, and republishing on every keystroke would redraw the
     /// popover for no reason. `ContentView` reads it when it appears and writes to it as the user
@@ -108,11 +126,11 @@ class MenuBarController: NSObject, ObservableObject {
             ? ["doc.on.clipboard.fill", "clipboard.fill", "doc.on.doc.fill", "doc.on.clipboard"]
             : ["doc.on.clipboard", "clipboard", "doc.on.doc"]
 
+        let configuration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         for symbolName in symbolNames {
-            if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: statusItemLabel) {
+            if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: statusItemLabel)?
+                .withSymbolConfiguration(configuration) {
                 image.isTemplate = true
-                image.size = NSSize(width: 17, height: 17)
-
                 return clipboardMonitor.isCapturePaused ? Self.slashed(image) : image
             }
         }
@@ -126,7 +144,7 @@ class MenuBarController: NSObject, ObservableObject {
     /// Swapping to a generic `pause` glyph instead would cost the user the one thing the menu bar
     /// icon is for, which is knowing at a glance which icon is MacClipboard. The slash runs
     /// lower-left to upper-right like every `.slash` symbol Apple ships, and a gap is knocked out
-    /// of the glyph underneath it so it stays readable at 17pt.
+    /// of the glyph underneath it so it stays readable at menu bar size.
     private static func slashed(_ base: NSImage) -> NSImage {
         let slashedImage = NSImage(size: base.size, flipped: false) { rect in
             base.draw(in: rect)
@@ -217,7 +235,7 @@ class MenuBarController: NSObject, ObservableObject {
         popover?.behavior = .semitransient  // Changed from .transient to .semitransient
         popover?.animates = true
         popover?.contentViewController = NSHostingController(
-            rootView: ContentView(clipboardMonitor: clipboardMonitor, menuBarController: self)
+            rootView: ContentView(clipboardMonitor: clipboardMonitor, host: self)
         )
     }
     
@@ -256,22 +274,6 @@ class MenuBarController: NSObject, ObservableObject {
             if button.target == nil || button.action == nil {
                 configureStatusButton(button)
             }
-        }
-    }
-    
-    // Public method to force button reinitialization if needed
-    func refreshMenuBarButton() {
-        // Remove old status item
-        if let oldStatusItem = statusItem {
-            NSStatusBar.system.removeStatusItem(oldStatusItem)
-        }
-
-        // Create fresh status item
-        setupStatusItem()
-
-        // Verify it worked
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            self.verifyButtonSetup()
         }
     }
     
@@ -353,22 +355,25 @@ class MenuBarController: NSObject, ObservableObject {
             }
         )
         
-        // Create and configure window with better size
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 400, height: 380),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 640),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        
+
         window.title = L10n.string("MacClipboard Settings", comment: "Settings window title")
         window.contentView = NSHostingView(rootView: settingsView)
-        window.center()
+        window.contentMinSize = NSSize(width: 460, height: 420)
         window.isReleasedWhenClosed = false
-        window.setContentSize(NSSize(width: 550, height: 500))
-        
-        // Ensure proper window ordering and focus
-        window.level = .floating
+        var contentSize = NSSize(width: 520, height: 640)
+        if let visibleFrame = NSScreen.main?.visibleFrame {
+            let overflow = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).height - visibleFrame.height
+            contentSize.height -= max(0, overflow)
+        }
+        window.setContentSize(contentSize)
+        window.center()
+
         window.orderFront(nil)
         
         // Store reference and show
@@ -393,18 +398,17 @@ class MenuBarController: NSObject, ObservableObject {
         } else {
             clipboardMonitor.refreshClipboardNow()
 
+            pasteRequest += 1
             // Capture the frontmost application BEFORE we activate ourselves
             previousApplication = NSWorkspace.shared.frontmostApplication
 
             // Recreate the content view each time to force fresh state (resets selection/highlight)
             if let popover = popover {
                 popover.contentViewController = NSHostingController(
-                    rootView: ContentView(clipboardMonitor: clipboardMonitor, menuBarController: self)
+                    rootView: ContentView(clipboardMonitor: clipboardMonitor, host: self)
                 )
             }
 
-            // Log current AX trust state every open for transparency (kept minimal)
-            _ = AXIsProcessTrusted()
             popover?.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             
             // Start monitoring for clicks outside
@@ -459,7 +463,7 @@ class MenuBarController: NSObject, ObservableObject {
     }
     
     func activatePreviousApplication() {
-                    guard let previousApp = previousApplication else { return }
+        guard let previousApp = previousApplication else { return }
         previousApp.activate(options: [.activateIgnoringOtherApps])
     }
     
@@ -473,41 +477,50 @@ class MenuBarController: NSObject, ObservableObject {
     }
 
     // MARK: - Paste Scheduling
+
+    /// Bumped by every paste and every popover open, so a paste still waiting for its app is dropped
+    /// once the user has moved on.
+    private var pasteRequest = 0
+
+    /// ⌘V goes to whatever is in front, so it is sent only once the app the popover was opened over
+    /// is back. Without one, or after 2 s, nothing is pasted and the item stays on the clipboard: a
+    /// hidden item must never land in a window the user did not choose.
     func schedulePasteAfterActivation() {
-        // Poll until the previous application becomes active, or timeout
+        pasteRequest += 1
+        let request = pasteRequest
+        guard let target = previousApplication else {
+            Logging.info("[Paste] Not pasted: there is no app to return to; the item is on the clipboard")
+            return
+        }
         let start = Date()
-        let timeout: TimeInterval = 2.0
-        let pollInterval: TimeInterval = 0.08
-        
 
         func attempt() {
-            // If we no longer have a previousApplication stored, just fire
-            guard let previous = self.previousApplication else {
-                
-                self.simulatePasteKeypress()
-                return
+            guard request == pasteRequest else { return }
+            switch Self.pasteStep(targetIsActive: target.isActive, elapsed: Date().timeIntervalSince(start)) {
+            case .paste:
+                simulatePasteKeypress(into: target)
+            case .wait:
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { attempt() }
+            case .giveUp:
+                Logging.info("[Paste] Not pasted: the previous app was not back within 2 s; the item is on the clipboard")
             }
-            if previous.isActive {
-                // App is active; send paste event
-                self.simulatePasteKeypress()
-                return
-            }
-            if Date().timeIntervalSince(start) > timeout {
-                
-                self.simulatePasteKeypress()
-                return
-            }
-            
-            DispatchQueue.main.asyncAfter(deadline: .now() + pollInterval) { attempt() }
         }
 
-        // Give a short grace period after activation attempt
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-            attempt()
-        }
+        // A grace period for the activation `hidePopoverAndActivatePreviousApp` started.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { attempt() }
     }
 
-    private func simulatePasteKeypress() {
+    enum PasteStep: Equatable {
+        case paste, wait, giveUp
+    }
+
+    /// The deadline wins over an activation that comes late: by then the user may be working elsewhere.
+    static func pasteStep(targetIsActive: Bool, elapsed: TimeInterval, timeout: TimeInterval = 2) -> PasteStep {
+        if elapsed > timeout { return .giveUp }
+        return targetIsActive ? .paste : .wait
+    }
+
+    private func simulatePasteKeypress(into target: NSRunningApplication) {
         permissionManager.checkPermission() // Refresh permission status
 
         guard permissionManager.isAccessibilityGranted else {
@@ -519,11 +532,17 @@ class MenuBarController: NSObject, ObservableObject {
             return
         }
 
+        let vKey = CGKeyCode(GlobalHotkeyKey.pasteKeyCode())
         guard let source = CGEventSource(stateID: .hidSystemState) else { return }
-        guard let keyDownEvent = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true) else { return }
+        guard let keyDownEvent = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: true) else { return }
         keyDownEvent.flags = .maskCommand
-        guard let keyUpEvent = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) else { return }
+        guard let keyUpEvent = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: false) else { return }
         keyUpEvent.flags = .maskCommand
+        // Checked again after the work above, so the keystroke follows the check immediately.
+        guard target.isActive else {
+            Logging.info("[Paste] Not pasted: another app came to the front; the item is on the clipboard")
+            return
+        }
         keyDownEvent.post(tap: .cghidEventTap)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
             keyUpEvent.post(tap: .cghidEventTap)

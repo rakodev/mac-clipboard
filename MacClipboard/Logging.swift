@@ -2,7 +2,7 @@ import Foundation
 import os
 
 /// Centralized logging utility so we can silence verbose output in release/distribution builds.
-/// Set `Logging.isVerbose = false` before packaging a release to greatly reduce console noise.
+/// The build configuration sets `isVerbose`: on in Debug, off in Release.
 enum Logging {
     /// Controls whether verbose diagnostic logs are emitted.
     /// Default is true in DEBUG builds, false otherwise.

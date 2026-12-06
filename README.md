@@ -26,11 +26,11 @@ Managing clipboard history shouldn't be complicated. MacClipboard gives you inst
 * 🖼️ **Image preview** - Full-size image preview with `Cmd+Z`
 * 🔎 **Read text from an image** - Press `Cmd+R` on a screenshot to save the text in it as a new item, recognised on your own Mac
 * 🎨 **Colour swatches** - A clip that is a colour (`#3A7BD5`, `rgb(58, 123, 213)`) shows the colour beside it
-* 🎯 **Quick paste** - Click an item, or select it and press Enter
+* 🎯 **Quick paste** - Double-click an item, or select it and press Enter
 * 💾 **Persistent storage** - History saved to disk, survives app restarts
 * 📁 **Multiple content types** - Supports text, images, and file paths
 * 🗑️ **Bulk delete** - Select multiple items with `Cmd+Click` for deletion
-* 🌗 **Dark & Light mode** - Automatically matches your system appearance
+* 🌗 **Dark & Light mode** - Follows your Mac's appearance, or stays light or dark if you prefer
 * ⚡ **Minimal footprint** - Native SwiftUI app with low memory usage
 * 🔧 **Highly configurable** - Adjust history size, storage limits, retention days
 * 🚀 **Launch at login** - Starts automatically when you log in (enabled by default)
@@ -56,7 +56,7 @@ From 0.2.0 the app updates itself (see [Update](#update)). An older copy needs o
 brew update && brew upgrade --cask macclipboard
 ```
 
-After installation, launch MacClipboard and enable Accessibility permissions (see [After Installation](#after-installation-required)).
+After installation, launch MacClipboard and allow it to paste for you (see [Allow Auto-Paste](#allow-auto-paste)).
 
 ### Direct Download
 
@@ -65,18 +65,20 @@ Download the latest release from [GitHub Releases](https://github.com/rakodev/ma
 1. Download `MacClipboard-Installer.dmg` (or `MacClipboard.zip`)
 2. Open the DMG and drag MacClipboard to Applications
 3. Launch MacClipboard from Applications or Spotlight
-4. **Enable permissions** (see below)
+4. **Allow auto-paste** (see below)
 
-### After Installation (Required)
+### Allow Auto-Paste
 
-MacClipboard needs Accessibility permissions for the global hotkey and auto-paste to work:
+MacClipboard needs Accessibility permission to paste for you: it presses `Cmd+V` in the app you were
+using. The global hotkey does not need it.
 
 1. Open **System Settings**
 2. Go to **Privacy & Security** → **Accessibility**
 3. Find **MacClipboard** in the list and enable it
 4. If prompted, click "Open System Settings" to go there directly
 
-Without this permission, the `Cmd+Shift+V` hotkey and automatic paste won't work.
+Without this permission, double-clicking an item or pressing Enter still puts it on the clipboard,
+and you paste it yourself with `Cmd+V`.
 
 ### Build from Source
 
@@ -145,7 +147,7 @@ While editing a copy:
 ### Using Clipboard Items
 
 * **Preview**: Click any item to see full content in the preview panel
-* **Paste**: Click an item, or select it with the arrow keys and press Enter
+* **Paste**: Double-click an item, or select it with the arrow keys and press Enter
 * **Search**: Just start typing over the list, digits included; `Tab` focuses the search field
 * **Formatting**: A clip copied from Word, Notes, Pages, Mail, TextEdit, a browser, Slack or any
   other app that offers styled text keeps its bold, italics, colours and links, and pasting it puts
@@ -157,7 +159,6 @@ While editing a copy:
 * **Sensitive**: Press `Cmd+H` to hide content - useful when showing clipboard in public. Press `Cmd+V` or click the eye icon to temporarily reveal (auto-hides when you switch items or close)
 * **Edit a copy**: Click the preview text (the caret lands where you clicked), press `Cmd+E`, or click the pencil icon. Saving adds a new item and leaves the original untouched. An edit of a hidden item stays hidden. Drag over the preview text to select it without opening the editor.
 * **Notes**: Add a note to any item (press `Cmd+N` or click the note field) - useful for labeling passwords, API keys, etc.
-* **Search**: Start typing to filter items instantly (searches content and notes)
 * **Multi-select**: Hold `Cmd` and click to select multiple items, or hold `Cmd` (or `Shift`) with
   `↑` and `↓` to grow the selection without leaving the keyboard. Reversing direction gives back
   what the presses before it took, and items picked with `Cmd`-click are kept
@@ -200,10 +201,11 @@ While editing a copy:
 
 ## Permissions
 
-MacClipboard automatically requests:
+MacClipboard asks for:
 
-* **Accessibility**: Required for automatic paste functionality and global hotkey (`Cmd+Shift+V`)
-- **Clipboard access**: Automatically granted for clipboard monitoring
+* **Accessibility**: so it can paste for you, by pressing `Cmd+V` in the app you were using. The
+  global hotkey works without it
+* **Clipboard access**: Automatically granted for clipboard monitoring
 
 ## Settings
 
@@ -212,6 +214,8 @@ Access settings via the gear icon or right-click menu.
 ### General
 
 * **Launch at login**: Start MacClipboard automatically when you log in (enabled by default)
+* **Appearance**: System, Light or Dark (default: System). System follows your Mac and changes with
+  it; Light or Dark keeps MacClipboard that way whatever your Mac is set to
 
 ### Clipboard History
 
@@ -230,8 +234,10 @@ Access settings via the gear icon or right-click menu.
   point.
 * **Save images to disk** (default: on): with it off, new images are kept in memory only, the
   newest 15, until MacClipboard quits. Images saved earlier stay saved.
-* **Storage limit**: 10MB - 10GB (default: 1GB)
+* **Storage limit**: 10MB - 10GB (default: 1GB). Past it, the oldest images that are not favorites
+  are deleted to make room; text is kept, since it takes almost no space
 * **Keep items for**: 1 - 365 days (default: 60 days)
+* **Keep images for**: 1 - 365 days (default: 30 days)
 * **Favorites**: Kept indefinitely, regardless of retention settings
 
 ### Privacy
@@ -296,11 +302,25 @@ If installed via Homebrew:
 brew uninstall --cask macclipboard
 ```
 
+That removes the app and keeps your history and settings, in case you come back. **Clear history
+when MacClipboard quits** runs only when the app quits normally, so if you rely on it, quit
+MacClipboard before uninstalling. To remove everything, favorites included:
+
+```bash
+brew uninstall --zap --cask macclipboard
+```
+
 If installed manually, quit the app and run:
 
 ```bash
 rm -rf /Applications/MacClipboard.app
 defaults delete com.macclipboard.app 2>/dev/null || true
+```
+
+and, to delete your history and favorites as well:
+
+```bash
+rm -rf ~/Library/Application\ Support/MacClipboard ~/Library/Caches/com.macclipboard.app
 ```
 
 ## Privacy & Security
@@ -317,7 +337,7 @@ defaults delete com.macclipboard.app 2>/dev/null || true
 * **Pause**: Recording can be switched off entirely, from the menu bar, for as long as you want
   (see [Pausing Capture](#pausing-capture))
 * **Secure by design**: Only accesses clipboard when content changes
-* **Minimal permissions**: Only needs accessibility for hotkey and auto-paste
+* **Minimal permissions**: Only needs Accessibility, to paste for you
 
 ## Contributing
 
@@ -327,8 +347,7 @@ See [Development Guide](docs/DEVELOPMENT.md) for how to build, contribute, and s
 
 **Global hotkey not working?**
 
-* Check System Settings > Privacy & Security > Accessibility
-* Ensure MacClipboard is allowed
+* Check that it is switched on under **Settings > Shortcuts**
 * If another app already uses the same combination, MacClipboard cannot register it. The popover
   and Settings both say so when this happens; record a different shortcut, or click the menu bar
   icon to open MacClipboard in the meantime.
@@ -383,9 +402,9 @@ there.
 **Persistence not working?**
 
 * Right-click the menu bar icon and select "Settings..."
-* Ensure "Enable Persistence" is toggled on (enabled by default)
+* Ensure **Save clipboard history** is switched on (it is by default)
 * Check available storage space if items aren't being saved
-* Persistence is disabled if storage limit is exceeded
+* Past the storage limit, the oldest images that are not favorites are deleted to make room
 
 **Focus not returning after using clipboard?**
 

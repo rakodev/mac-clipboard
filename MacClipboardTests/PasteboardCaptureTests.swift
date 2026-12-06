@@ -7,13 +7,11 @@ import AppKit
 final class PasteboardCaptureTests: StoreBackedTestCase {
     private var pasteboard: NSPasteboard!
     private var preferences: UserPreferencesManager!
-    private var suiteName: String!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
         pasteboard = NSPasteboard(name: NSPasteboard.Name("MacClipboardTests-\(UUID().uuidString)"))
-        suiteName = "MacClipboardTests-\(UUID().uuidString)"
-        preferences = UserPreferencesManager(defaults: try XCTUnwrap(UserDefaults(suiteName: suiteName)))
+        preferences = UserPreferencesManager(defaults: try makeTestDefaults())
         preferences.imageStorageCompacted = true
     }
 
@@ -21,10 +19,6 @@ final class PasteboardCaptureTests: StoreBackedTestCase {
         pasteboard?.releaseGlobally()
         pasteboard = nil
         preferences = nil
-        if let suiteName {
-            UserDefaults.standard.removePersistentDomain(forName: suiteName)
-        }
-        suiteName = nil
         try super.tearDownWithError()
     }
 

@@ -133,18 +133,23 @@ class PersistenceManager: ObservableObject {
                 try FileManager.default.createDirectory(at: storeDirectoryURL, withIntermediateDirectories: true)
                 container.persistentStoreDescriptions = [NSPersistentStoreDescription(url: storeURL)]
             } catch {
-                // A dev build falls back to the default location rather than failing to start.
-                // Worth knowing about, since it means sharing a store with a release build again.
-                // A store that named its own directory must not fall back: that would put its
-                // writes in the user's history, which is the one thing the seam exists to prevent.
+                // Never fall back to the default location: for a dev build that is the release
+                // build's history, which its maintenance and quit clear would then delete from, and
+                // for a store that named its own directory (a test) it is the user's.
                 if case .directory = storeLocation {
                     fatalError("Could not create the store directory at \(storeDirectoryURL.path): \(error.localizedDescription)")
                 }
-                Logging.info("💾 Could not create the dev store directory, using the default location: \(error.localizedDescription)")
+                Logging.info("💾 Could not create the dev store directory, so history stays in memory: \(error.localizedDescription)")
+                DispatchQueue.main.async {
+                    self.lastStoreLoadError = error.localizedDescription
+                }
+                loadTemporaryStore(into: container)
+                return
             }
         }
 
-        // Configure for external binary storage
+        // Nothing reads the change history, but a store that has kept one opens read-only without it,
+        // so it stays on and `purgeHistory` keeps it small.
         if let description = container.persistentStoreDescriptions.first {
             description.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)
             description.setOption(true as NSNumber, forKey: NSPersistentStoreRemoteChangeNotificationPostOptionKey)
@@ -232,21 +237,6 @@ class PersistenceManager: ObservableObject {
             }
         }
         return try result.get()
-    }
-    
-    // MARK: - Save Operations
-    
-    func saveContext() {
-        do {
-            try performOnContext {
-                if backgroundContext.hasChanges {
-                    try backgroundContext.save()
-                    Logging.debug("💾 Context saved successfully")
-                }
-            }
-        } catch {
-            Logging.info("💾 Save error: \(error.localizedDescription)")
-        }
     }
     
     // MARK: - Clipboard Item Persistence
@@ -610,27 +600,6 @@ class PersistenceManager: ObservableObject {
         return false
     }
 
-    func setSensitive(itemId: UUID, value: Bool) {
-        do {
-            try performOnContext {
-                let request: NSFetchRequest<PersistedClipboardItem> = PersistedClipboardItem.fetchRequest()
-                request.predicate = NSPredicate(format: "id == %@", itemId as CVarArg)
-
-                let items = try backgroundContext.fetch(request)
-                if let item = items.first {
-                    item.isSensitive = value
-                    item.updatedAt = Date()
-                    if backgroundContext.hasChanges {
-                        try backgroundContext.save()
-                    }
-                    Logging.debug("Set sensitive for item \(itemId): \(value)")
-                }
-            }
-        } catch {
-            Logging.info("Set sensitive error: \(error.localizedDescription)")
-        }
-    }
-
     /// Apply isSensitive=true to all items with isAutoSensitive=true (skip manually unsensitive)
     func applyAutoSensitiveFlag() {
         do {
@@ -853,6 +822,24 @@ class PersistenceManager: ObservableObject {
         return deleted
     }
 
+    /// Unpurged, the change history grows with every save and delete, and storage pressure pays for it
+    /// in images.
+    func purgeHistory(olderThan age: TimeInterval = 86_400) {
+        do {
+            try performOnContext {
+                // The in-memory store a failed load falls back to keeps no history and refuses the request.
+                guard backgroundContext.persistentStoreCoordinator?.persistentStores.first?.type == NSSQLiteStoreType else {
+                    return
+                }
+                _ = try backgroundContext.execute(
+                    NSPersistentHistoryChangeRequest.deleteHistory(before: Date().addingTimeInterval(-age))
+                )
+            }
+        } catch {
+            Logging.info("💾 Could not purge the store's change history: \(error.localizedDescription)")
+        }
+    }
+
     /// Returns the ids removed, so memory can drop the same rows.
     @discardableResult
     func cleanupOldItems(olderThan days: Int, scope: CleanupScope = .everything) -> Set<UUID> {
@@ -963,26 +950,5 @@ extension Data {
     /// Whether these bytes already carry the PNG signature.
     var isPNGEncoded: Bool {
         starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-    }
-}
-
-// MARK: - ClipboardContentType Extension
-
-extension ClipboardContentType {
-    var rawValue: Int {
-        switch self {
-        case .text: return 0
-        case .image: return 1
-        case .file: return 2
-        }
-    }
-    
-    init?(rawValue: Int) {
-        switch rawValue {
-        case 0: self = .text
-        case 1: self = .image
-        case 2: self = .file
-        default: return nil
-        }
     }
 }

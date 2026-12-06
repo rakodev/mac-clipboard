@@ -16,6 +16,326 @@ Use this format for each completed item:
 
 ## Completed Tasks
 
+### 2026-12-06 - ⌘, opened an empty Settings window
+
+- Source: fixed on sight while checking Settings on the dev copy after the 0.2.0 release.
+- Summary: The app declares SwiftUI's `Settings` scene, holding `EmptyView()`, only because an
+  `App` needs a scene, and SwiftUI gave it a hidden "Settings…" item in the app menu with ⌘, as its
+  key. The real Settings window is the one `MenuBarController.showSettings` builds, which has no use
+  for ⌘,, and the popover's shortcut table declines it too, so pressing it reached that item and
+  opened a blank window. The scene now replaces `.appSettings` with an empty command group, so ⌘,
+  does nothing; making it open the real Settings is in `FOLLOWUPS.md`. 0.2.0 and earlier have the
+  bug.
+- Verification: `SearchTypingTests.testCommandCommaOpensNoEmptySettingsWindow` (the test host's
+  main menu holds no ⌘, item) failed before the fix and passes after; `make test`, 303 pass, no new
+  warnings. On the dev copy, with the real Settings window open, ⌘, sent to its process opened a
+  second, empty window before the fix and nothing after. From the popover it is read from the code
+  (its table's `default` arm returns false for ⌘,), not tried, since that needs the popover open.
+  Independent review by copilot (gpt-6.1-sol, xhigh), with this session's post-release records: no
+  finding on the fix.
+
+### 2026-12-06 - Silent, mandatory updates through Sparkle 2, as MacStats does
+
+- Source: P1 from `BACKLOG.md` ("Update silently and mandatorily with Sparkle, as MacStats does").
+- Summary: Owner decision 2026-12-05: from 0.2.0 MacClipboard updates the way MacStats does,
+  through Sparkle 2, mandatory and silent, with no prompt, badge, banner, menu item or setting.
+  Ported rather than redesigned: `SoftwareUpdater` (MacStats' file, logging through
+  `Logging.info`), the partial `MacClipboard/Info.plist` with the `SU*` keys merged into the
+  generated plist, and Sparkle 2.10.1 as a SwiftPM package with `Package.resolved` committed.
+  Decided while the owner was away, as the item recommended: the EdDSA key is the one MacStats
+  signs with, so there is one key to back up, and both apps pin the same Sparkle version, so
+  `sign_update` is byte-identical and its keychain grant covers both. `AppDelegate` starts the
+  updater after the in-place-upgrade poll, and its about-to-install callback stops that poll.
+  Found in review, the reverse holds too: a downloaded update waits while that poll's relaunch is
+  underway, so the two relaunch paths cannot overlap. Also found in review: an unsaved edit lives
+  only in memory, so a downloaded update waits while the popover is open or an edit is unsaved,
+  and installs 10 seconds after a popover close that finds neither (picking an item closes the
+  popover before its ⌘V); a quit installs it regardless, as Sparkle always does. Dev builds and
+  the test host never start it. Removed with their tests and checklist entries: `UpdateService`,
+  `UpdateChecker` and `ReleaseVersion`, the icon badge, the "Check for Updates" menu item and
+  alerts, the popover banner, the Settings toggle and footer row, and the four preference keys
+  (old values stay in users' defaults, unread). The README, `CLAUDE.md` and `docs/DEVELOPMENT.md`
+  say the daily appcast fetch, and the download of an update it lists, are the only unprompted
+  network traffic and carry no system profile, and the README that the update's restart is a quit like any other ("Clear history when
+  MacClipboard quits" applies); `DISTRIBUTION.md` has the key, its backup and how to check a
+  published feed. The cask keeps no `auto_updates` in this release, so a plain `brew upgrade`
+  still moves 0.1.x installs; the follow-up is in the umbrella backlog.
+- Verification: `xcodebuild test`, 282 pass in the release run. `SoftwareUpdaterTests`: the test
+  host's merged Info.plist carries the feed, a 32-byte key, the automatic flags and no system
+  profiling; Sparkle.framework is embedded; the updater never starts under the test host; an
+  update installs at once when nothing is in use, and otherwise waits for a popover close that
+  finds nothing in use, then installs once. The Debug product embeds Sparkle.framework with the
+  generated keys intact, and `sign_update` signs with the keychain key without a prompt.
+  Independent review by copilot (gpt-6.1-sol, xhigh), together with the release script, in three
+  rounds: the unsaved edit, the one-way relaunch coordination and the README's unconditional
+  "history is kept" in the first; a paste still pending when an update becomes ready in the
+  second (the first install attempt now waits out the same 10 seconds); then NO_FURTHER_FINDINGS.
+  Released as 0.2.0 (build 45) the same day: the published `appcast.xml` is well-formed, names
+  build 45 and macOS 13.0, and its ZIP verifies with `sign_update --verify`. `brew upgrade --cask
+  macclipboard` installed it here (Gatekeeper: notarized Developer ID, staple valid, the pinned
+  designated requirement), and it launched as `Launched Release build 0.2.0 (45)` with no
+  `[Update]` error. Still to see: the next release reaching an installed copy by itself.
+
+### 2026-12-06 - Release script: never publish an un-notarized build or a broken cask
+
+- Source: P1 from `BACKLOG.md`.
+- Summary: `build.sh` is now a port of mac-stats' hardened release script. Release mode runs a
+  full preflight before changing anything: a clean tree (refused, never auto-committed with
+  `git add -A`), `main` current with origin, the local noreply identity, `gh` able to push,
+  create-dmg, fzf when no `--version`, the tap on its default branch and current, a cask with
+  exactly one `version` and `sha256` line, the Developer ID identity for team K542B2Z65M, a
+  usable notarization profile, Sparkle's tools and a keychain key matching `SUPublicEDKey`, an
+  unused tag and release, and passing tests. `set -eo pipefail`. The version bump is written to
+  the working tree only, and `on_exit` restores it if anything fails before the bump commit, so
+  such a failure leaves no commit, tag or version change behind. A failure after it (the push, the
+  GitHub release, the tap) stops and lists the steps done, for the rest to be finished by hand from
+  `DISTRIBUTION.md`. Notarization and the DMG are mandatory for a release; the
+  app's entitlements must be exactly the declared set; every executable in the embedded
+  frameworks must be signed by the team with hardened runtime and a timestamp; the DMG is signed
+  before it is notarized and stapled. Only after the artifacts are validated does it commit the
+  bump, tag, push branch and tag atomically, publish the GitHub release with the ZIP, DMG and
+  `appcast.xml`, and commit just `Casks/macclipboard.rb` in the tap with the sha of a DMG that
+  exists. The release ZIP is made with `ditto`, since `zip -r` breaks Sparkle.framework's
+  symlinks. MacClipboard's own rules are kept: the pinned designated requirement, the archive in
+  `build/DerivedDataRelease` (now also removed when a run fails), the loose exported app removed
+  after packaging, and `clean-dev-artifacts.sh` in report mode.
+- Verification: `bash -n build.sh`; the exact entitlements comparison matched the installed
+  0.1.29; reviewed with the Sparkle port (above), and no finding concerned the script. The 0.2.0
+  release, the end-to-end check the item named, ran it unattended from a clean tree (the
+  uncommitted work stashed, then restored) with `--version` and `--notes`: every preflight check
+  passed, 282 tests passed, the app and the DMG were notarized, stapled and accepted, the
+  entitlements and nested signatures verified, and only then came the bump commit `1296fa8`, the
+  atomic push of `main` and `v0.2.0`, the GitHub release, and tap commit `2d12b35`, which also
+  carried the cask's pending `depends_on macos: :ventura` after the script's warning that it
+  would.
+
+### 2026-12-06 - Test runs leave no preference files behind
+
+- Source: P2 from `BACKLOG.md`.
+- Summary: A suite named by an absolute path is kept at that path, so `makeTestDefaults()` (beside
+  `StoreBackedTestCase` in `PersistenceStoreTests.swift`) gives each test a suite in a temporary
+  directory of its own, which a teardown block removes, failing the test if it cannot. Every call
+  site uses it, in place of each class's UUID-named suite, `AppearancePreferenceTests`' own helper
+  and `SnapshotTests`' per-run suite. `StoreLocationTests` checks the premise, so a macOS that read
+  the path as a plain name would fail a test instead of quietly filling `~/Library/Preferences`
+  again. A first run left two suites in the temporary folder: the monitor behind two popover
+  snapshots outlives its views and writes the pasteboard's change count on its next tick, after
+  the suite is gone (under the old per-run suite, that write landed in the next test's).
+  `SnapshotTests` now pauses each monitor in a teardown block that runs before the suite's. The
+  1,797 existing files (1,785 empty, 12 holding only test keys) were moved to
+  `~/.Trash/MacClipboardTests preferences 2026-12-06/`, each only after its name and keys were
+  checked. The 0.2.0 release's test run, which tests the committed code from before this fix, left
+  31 more; they went to the same folder after a check of their names. mac-menubar's matching item
+  now names the fix.
+- Verification: `make test` twice: 302 pass, no new warnings, `~/Library/Preferences` gained no
+  files (2,939 before and after) and the temporary folder no `MacClipboardTests-*` entry; a rescan
+  with no test host running finds none of the old names. (Each full run does leave one empty
+  folder named only by a UUID in the temporary folder; nothing in the app or the tests makes one.)
+  Probed first with a standalone binary: the plist is at the path as soon as `set` returns,
+  removing the domain and then the directory never raced (40 of 40), and only a later write
+  recreates it. Independent review by copilot (gpt-6.1-sol, xhigh): the path premise had no
+  failing check, and the cleanup swallowed errors and leaked its directory if the suite failed to
+  open. Both fixed, then NO_FURTHER_FINDINGS.
+
+### 2026-12-06 - Make the user-facing docs match the app
+
+- Source: P2 from `BACKLOG.md`.
+- Summary: The README now says that a double click pastes (a click selects); that the appearance
+  can stay light or dark (Settings > General, now listed); that Accessibility is for auto-paste
+  only (the section is "Allow Auto-Paste", and the hotkey troubleshooting points at Settings >
+  Shortcuts); what the storage limit deletes (the oldest images that are not favorites); the image
+  retention setting; and that an uninstall keeps the history unless run with `--zap`, with the
+  manual commands to delete it and a note that the quit-time clear needs an orderly quit. A
+  duplicate, incomplete Search bullet is gone. The README screenshot showed a running copy's
+  history; it is now `SnapshotTests`' synthetic `popover-light.png` with the Dev badge painted out,
+  as `docs/DEVELOPMENT.md` records. The old image stays in the repository's history. The hotkey
+  claim is corrected in `DISTRIBUTION.md`, `docs/DEVELOPMENT.md` (twice) and this repo's
+  `CLAUDE.md`, whose Signing section no longer calls the apple-events entitlement the paste path's
+  (an existing follow-up asks whether it is needed at all). `FavoritesExport`'s comment no longer
+  says images are stored as TIFF, and `Logging`'s no longer asks for a flag the build sets. The
+  update-check statements and `DISTRIBUTION.md`'s manual release flow had already gone with the
+  Sparkle and release-script items.
+- Verification: every statement checked against the code: the row's tap gestures;
+  `RegisterEventHotKey` registered with no Accessibility check, the synthetic `Cmd+V` being the
+  only gated path; `AppearancePreference.default`; `evictImagesUntilWithin`; the retention
+  defaults; the cask's `zap trash:` list. Not checked on the dev copy, as the item asked for the
+  hotkey claim: the screen was locked, and the check needs someone at the keyboard (switch the dev
+  copy's Accessibility off and press its hotkey). Independent review by copilot (gpt-6.1-sol,
+  xhigh), four rounds: "picking an item" did not say how, and the install heading overstated the
+  need; the uninstall note promised a quit Homebrew may not make; two more places tied the hotkey
+  to Accessibility; the entitlement wording; a duplicate follow-up. All fixed, then
+  NO_FURTHER_FINDINGS.
+
+### 2026-12-06 - Make it cute: preview pane, image viewer, Settings and menu bar icon
+
+- Source: P1 from `BACKLOG.md`.
+- Summary: Taken for the owner, who was away: Settings is a grouped `Form`, as recommended. Quick
+  Look was not taken, against the recommendation: `QLPreviewPanel` and `QLPreviewView` show only a
+  file, so every image opened would first be written to a temporary file. That breaks the rule that
+  no image is written while "Save images to disk" is off, and puts hidden images in a second place
+  on disk; the plan review agreed. The in-app viewer stays, restyled: round icon buttons with
+  VoiceOver labels (`HeaderIconButton`, now shared), the image's size and zoom in rounded type, and
+  a sheet the popover's width (at least 520 by 420) instead of 700 by 500 overhanging it. Fixed on
+  sight there: Fit scaled an image that was already fitted by 500 over its width, shrinking a big
+  one far below fit, so Fit now does what Reset did and Reset is gone; the zoom buttons left the
+  pinch's starting scale behind, so the next pinch jumped back; a single-tap handler that only
+  logged is gone. The preview's title row is the type chip and the source app (which now truncates
+  first) beside the actions, in place of the "Preview" caption; the content sits on a rounded card,
+  the note field is a capsule, and the captions use rounded type. `ClipboardTypeChip` builds itself
+  from an item, with VoiceOver labels (Text, Link, Image, Files, Hidden), for the row and the
+  preview. Settings' sections (General, Clipboard History, Persistence, Privacy, Shortcuts, and
+  Installation when it has an issue) have accent SF Symbol headers, captions sit under their
+  switches or in section footers, and sliders are labelled rows with aligned values. Every control,
+  handler, alert and caption is kept; five labels lost their colons. The window opens at 520 by 640
+  (shorter on a small screen), resizes down to 460 by 420, and sits at the normal level instead of
+  floating above every app. The menu bar symbol is configured at 13 pt medium instead of squeezed
+  into a 17 pt square, so it keeps its shape (17 by 19), still a template.
+- Verification: `make test`, 301 passed (the viewer's snapshot is new), no new warnings. Snapshots
+  in light and dark: the preview with text, and with a hidden item whose long, uninstalled source
+  name truncates beside all four actions; the viewer; Settings as it opens, and every row at 520 and
+  at 460 points. The menu bar icon, old and new, paused included, rendered offscreen from a scratch
+  script. Independent review by copilot (gpt-6.1-sol, xhigh): the plan, with five findings (the
+  pinch bug, a simpler window size, the source name's fixed size, labels for the icon buttons,
+  fuller Settings snapshots), all taken; then the diff, NO_FURTHER_FINDINGS. On screen, on the dev copy
+  `./run.sh` installed: the icon is the filled dev variant, a template drawn dark, crisp and centred
+  on the light menu bar; Settings, opened from the icon's menu, comes up centred at 520 by 640 with
+  every section and the footer drawn, in light and, launched with `-appearance dark` (which left the
+  stored choice alone), in dark. Not seen: the icon on a dark menu bar or paused, and the viewer as a
+  sheet (opening, Escape), which needs the popover and is the owner's to look at.
+
+### 2026-12-06 - Make it cute: popover rows, header, filters and empty state
+
+- Source: P1 from `BACKLOG.md`.
+- Summary: The owner was away and asked for the recommended option on each decision, so: the accent
+  colour is the icon's blue through the `AccentColor` asset (#214FD9 in light, #5C99FF in dark), the
+  filters are pills rather than the segmented control, and the title, rows, pills and empty state use
+  rounded type. Rows are soft cards: radius 8, a light accent fill and a 1 pt accent stroke when
+  selected, multi-select in accent with its checkmark beside the star instead of over it (read as
+  "Selected" by VoiceOver), a hover wash, and 2 pt between rows. The leading glyph is a 22 pt tinted
+  chip (`ClipboardTypeChip`) for text, a link (a clip that is one http or https address, checked only
+  within 2,048 bytes), an image, files, or the lock of a hidden clip; thumbnails are 28 pt rounded
+  squares, so the memo draws 56 px. The star bounces on macOS 14 and later. Header actions are 24 pt
+  round targets that light up under the pointer (`HeaderIconButton`), with the same labels and help.
+  The pills show each tab's count, and their highlight slides unless Reduce Motion is on; VoiceOver
+  reads the tab's name as before, with the count as its value. The empty state sits in an accent
+  circle and, while the global hotkey works, shows it as a keycap. The popover's height constants
+  follow the taller rows (`itemHeight` 41, `baseHeight` 98), so six rows still show. Left out: rows
+  sliding in (the view is rebuilt on every open, so the list would animate on every open, on the way
+  to a paste), the empty state's slow float (an endless animation costs energy at idle), and sliding
+  banners (AppKit resizes the popover with the banner, so a slide inside it would fight the resize).
+  Rows are padded 5 by 8 rather than 6 by 8, to keep their height down.
+- Verification: `make test`, 300 passed, no new warnings. `SnapshotTests` before and after, in light
+  and dark: the list, the selected row, a hidden item, the empty state and the three banners; the
+  width is still asserted at 520. Not rendered: hover and multi-select. Independent review by copilot
+  (gpt-6.1-sol, xhigh): three findings (the link check counted characters, and one character can be
+  any length; the sliding highlight ignored Reduce Motion; an uppercase scheme was not a link), all
+  fixed, then NO_FURTHER_FINDINGS.
+
+### 2026-12-06 - Split ContentView.swift and ClipboardMonitor.swift, and remove dead code
+
+- Source: P1 from `BACKLOG.md`.
+- Summary: Every top-level type moved, verbatim and with its doc comment, from the two files into
+  22 feature files. On the popover side: rows, preview, search field, editor, text view,
+  confirmations and the like. On the history side: the capture policy, sensitivity detection, rich
+  text, merger, edit, Merge, Split and the item model. `ContentView.swift` keeps the popover
+  struct, whose methods use its private state (1,682 lines from 3,953), and `ClipboardMonitor.swift`
+  keeps the monitor (1,284 from 2,234). Five private declarations used across the new files became
+  internal; nothing else changed. Removed, each with no caller: the `showImagePreviews` preference
+  (nothing read it, so a stored value is now ignored), `PersistenceManager.saveContext` and
+  `setSensitive`, a hand-written copy of `ClipboardContentType`'s raw values (identical to the
+  enum's own, which a new test pins), `PermissionManager.requestPermission`,
+  `MenuBarController.refreshMenuBarButton`, and an `AXIsProcessTrusted()` call whose result was
+  discarded. `DEVELOPMENT.md`'s file tree and task table name the new files. Line numbers in the
+  backlog and followups became symbol names. `SnapshotTests` share one defaults suite per run
+  instead of one per test, since each suite leaves a file in `~/Library/Preferences`.
+- Verification: `make test`, 300 passed (xcresulttool), with no new warnings; the 22 snapshot PNGs
+  saved before the split are byte-identical after it. Independent review by copilot
+  (gpt-6.1-sol, xhigh): one finding, that a fixed suite name would be shared by two runs at once,
+  fixed with a name per run; round 2, NO_FURTHER_FINDINGS.
+
+### 2026-12-06 - A safe way to see the UI: injectable state and PNG snapshots
+
+- Source: P1 from `BACKLOG.md`.
+- Summary: `ContentView` reaches `MenuBarController` only through a small `PopoverHost` protocol
+  (the permission manager, the edit draft, the hotkey flag and its publisher, and five actions),
+  which the controller meets unchanged. It and `SettingsView` take their `UserPreferencesManager` as
+  an argument instead of reading `.shared` in a property initializer. `PreviewFixtures` (Debug
+  builds only) holds synthetic clips: text from three apps, one with a note, an image, a favorite
+  and a hidden clip, saved to a store, defaults suite and named pasteboard of their own.
+  `PreviewPopoverHost` stands in for the controller, and `PermissionManager(granted:)` gives the
+  banner a fixed state with no check or timer. Both `#Preview`s use them, so neither opens the dev
+  store, polls the real pasteboard or registers the hotkey. `SnapshotTests` render the popover
+  (with history, empty, with a hidden clip selected, with every banner), each row and Settings, in
+  light and dark, into `build/snapshots/`, as MacStats does, redrawing the popover until two
+  drawings match. They check that each drew in its appearance, that the preview shows the newest
+  clip, and that a hidden clip's text is in no text view. Settings fixes its own size and scrolls,
+  so its snapshot shows the top of the form. Decided: `build/snapshots/` rather than the item's
+  temporary folder, to match MacStats and the `macos-app` skill; capture runs on the private
+  pasteboard rather than paused, since a paused monitor draws its banner on every snapshot. Fixed on
+  sight, found in the first snapshots: the scroll-to-top button showed on every open with the list
+  at the top. The first selection moved the list into the other branch of an if/else, and the old
+  first row's late `onDisappear` marked the list as scrolled down. The list now stays in one place
+  and the preview is added beside it.
+- Verification: `make test`, 299 passed (xcresulttool), with the same warnings as before. Every
+  popover and Settings PNG and several rows looked at, in light and dark: fixtures only.
+  Independent review by copilot (gpt-6.1-sol, xhigh): the plan, with five findings, all taken (pin
+  everything the permission banner reads, keep the hotkey flag observed since Settings can be open
+  beside the popover, drop the eager `.shared` initializers, wait for the drawing to settle rather
+  than a fixed time, and say who owns and removes the fixtures); then the diff, NO_FURTHER_FINDINGS.
+  The `macos-app` skill and `DEVELOPMENT.md` now point at the snapshots.
+
+### 2026-12-06 - Capture and list performance: image comparison, thumbnails, regexes, previews
+
+- Source: P1 from `BACKLOG.md`.
+- Summary: Two images of the same size now compare by a SHA-256 digest of their TIFF bytes, made
+  once per image instance and kept in a `ClipboardImageMemo`, a reference shared by every copy of the
+  item. A capture used to render both images to uncompressed TIFF for each of up to ten recent images
+  of its size, about 60 MB each for a full-screen screenshot. The same memo draws each row's
+  40-pixel thumbnail once, where a 20-point row scaled the full image on every render. The
+  sensitivity patterns compile once, into static arrays, instead of 13 + 11 regexes per check; a test
+  fails if any pattern does not compile, and every pattern has a match and a near miss, including the
+  JWT and Google key patterns that had none. `previewText` reads at most 100 characters up to the
+  first line break instead of splitting the whole clip into lines. Fixed on sight: the preview's cache
+  of lazily loaded images said it evicted the oldest of 20 but evicted arbitrary entries, possibly
+  the one just loaded, and kept images alive past the history's limit of 15; it now holds only the
+  selected item's image. Filed rather than fixed, as not small: a capture still digests on the main
+  thread, once per new image that has a same-size image among the ten newest and once per image read
+  back from the store (P2 in `BACKLOG.md`), since moving that off needs an asynchronous capture path
+  for images.
+- Verification: `make test`, 293 passed (xcresulttool), with the same warnings as before. New tests:
+  the same picture is one clip and a one-pixel change is not; an item whose image is replaced by
+  another instance is compared by that instance; the thumbnail is 20 points and 40 pixels and shared
+  by copies; the preview text cases; every pattern compiles, matches its example and misses its near
+  miss. Independent review by copilot (gpt-6.1-sol, xhigh): round 1 found a stale digest after an
+  image is unloaded and read back (fixed by keying the digest to the image instance, with a test) and
+  main-thread encoding on a cold cache (reduced, and filed as above); round 2, NO_FURTHER_FINDINGS.
+  Not run here: copying several full-screen screenshots in a row on the dev copy, since writing to
+  the pasteboard would put test clips in the installed copy's history; an owner check.
+
+### 2026-12-06 - Core Data stack: purge persistent history
+
+- Source: P1 from `BACKLOG.md`.
+- Summary: persistent history tracking stays on, because a store that has had it opens read-only without it, but nothing reads the history, and it was never purged. `PersistenceManager.purgeHistory` deletes what is older than a day (`NSPersistentHistoryChangeRequest.deleteHistory(before:)`), and the hourly `performMaintenance` runs it first. It skips the in-memory store a failed load falls back to, which keeps no history and refuses the request (Cocoa error 134091), so that degraded mode does not log an error every hour. The misleading "external binary storage" comment is corrected, and `CLAUDE.md` states the rule. No VACUUM: SQLite reuses the freed pages, so the purge stops the growth rather than shrinking the file, and history rows hold change records, not image bytes.
+- Verification: `make test`, 286 passed; `ChangeHistoryTests` (saving records history, a one-day purge keeps it, a zero-age purge removes all of it and leaves the row). Independent review by copilot (gpt-6.1-sol, xhigh): NO_FURTHER_FINDINGS.
+
+### 2026-12-06 - Small popover and Settings bugs
+
+- Source: P1 from `BACKLOG.md`.
+- Summary: the hidden row star no longer takes clicks (`allowsHitTesting` only while it shows), so a click near a row's right edge selects the row. The image zoom badge is a `.primary` glyph on `.regularMaterial`; it was white on `Color.primary`, which vanished in dark mode. The storage slider runs from 0 in steps of 100, so its stops include the 1 GB default and 10 GB, and the preference turns the first stop into its 10 MB minimum. The image size line reads the bitmap's pixels instead of `NSImage.size`'s points.
+- Verification: `make test`, 285 passed; `ClipboardPreviewImageSizeTests` (a 200 × 100 pixel bitmap at 100 × 50 points reads "200 × 100 px"). Independent review by copilot (gpt-6.1-sol, xhigh), with no findings on these four. Not done, the owner's on the dev copy in light and dark: click a row's right edge, look at an image's badge and size, and move the storage slider to both ends and back to 1 GB.
+
+### 2026-12-06 - Pasting: "Copy ⏎" pastes, ⌘V follows the layout, and no paste goes astray
+
+- Source: P1 from `BACKLOG.md` ("Pasting: "Copy ⏎" does not paste, ⌘K on Dvorak, a blind paste after the timeout").
+- Summary: decision (a), the recommendation, taken while the owner was away: the preview's "Copy ⏎" pastes and reads "Paste ⏎", like ⏎ and the "Plain ⇧⏎" button beside it. ⌘V is now the key that types V with ⌘ held on the current layout (`GlobalHotkeyKey.pasteKeyCode`, falling back to key 9). On Dvorak the app used to receive ⌘K. The paste goes only to the app the popover was opened over. With none, or when that app is not back within 2 s, nothing is pasted and the item stays on the clipboard; before, ⌘V went to whatever was in front. Found in review and fixed: a waiting paste keeps its own target and is dropped once another paste starts or the popover opens again; the deadline wins over a late activation; and the target is checked again right before the keystroke. `docs/DEVELOPMENT.md` has a new section, "A Paste Goes Back to the App It Came From", and the smoke test checks Paste ⏎ and both Dvorak layouts.
+- Verification: `make test`, 285 passed. `GlobalHotkeyShortcutTests` covers the lookup over fake Dvorak and "Dvorak - QWERTY ⌘" layouts and one with no V, and the deadline winning over a late activation. The lookup also ran against the installed layouts' own data with ⌘ held: US, French and Russian give 9, Dvorak 47, "Dvorak - QWERTY ⌘" 9. Independent review by copilot (gpt-6.1-sol, xhigh), two rounds: three findings on the wait, all fixed, then NO_FURTHER_FINDINGS. Declined: posting the keystroke to the target's pid, since some apps ignore pid-targeted keyboard events. Not done, the owner's on the dev copy: a real paste into TextEdit on each layout.
+
+### 2026-12-06 - Slim CLAUDE.md to 3,000 words and tidy the dev tooling
+
+- Source: P1 from `BACKLOG.md`.
+- Summary: `CLAUDE.md` went from 10,593 words to 2,370, each rule stated once, with `docs/DEVELOPMENT.md` holding the why. The "When modifying X" checklists moved verbatim into a new "Checks per Area" section of `docs/RELEASE_SMOKE_TEST.md`, with the hotkey checks that were in `DEVELOPMENT.md`. The release narratives (the bundle id history, the signing stories) moved to `docs/DEVELOPMENT.md`, along with the file tree, now under "Project Structure" with a task-to-files table; its Testing section is now a pointer. The smoke test builds its artifact with `./build.sh`, which publishes nothing, rather than `release`. `make test` is new and is now the test command everywhere one is written: the tracker items, `DISTRIBUTION.md` and the `macos-app` skill. It, `make dev` and `make clean` pass `-packageAuthorizationProvider netrc`. `make dev` had lacked it since the Sparkle port, a bug fixed here because `run.sh` calls it. `make clean` now cleans the Debug build instead of a repo folder nothing writes. `run.sh` finds its product through `xcodebuild -showBuildSettings` (`BUILT_PRODUCTS_DIR`), as the MacStats commands do, instead of the first DerivedData folder that matched. The item asked for its own `-derivedDataPath`, which would have cost a second build cache and a second Sparkle checkout for the same guarantee. Deleted: `dev-build.sh` and `build-dev.sh` (duplicates of `make dev`; the second also claimed an ad hoc build keeps Accessibility), the stale `.github/copilot-instructions.md`, the unreferenced and malformed `MacClipboard/ClipboardManager.entitlements`, and `ClipboardData.xcdatamodeld/Contents` (a stale copy of the first model). Fixed on sight, found by the plan review: a dev build that could not create its store folder fell back to the default location, which is the release build's history, and its maintenance and quit clear would then have deleted from it. It now keeps that session's history in memory, as a failed store load already does.
+- Verification: `wc -w CLAUDE.md` (2,370); `make test`, 282 passed, with the same warnings as before; `bash -n run.sh`, and its lookup resolves to this checkout's Debug products. Independent review by copilot (gpt-6.1-sol, xhigh): the plan; the tooling diff (NO_FURTHER_FINDINGS); the docs in three rounds: fourteen findings (four rules lost in the move, a few claims the code contradicts, stale symbol names, three contradictions between files), all fixed in the wording, then one more on memory-only images, then NO_FURTHER_FINDINGS. `./run.sh` end to end after the 0.2.0 release: it built, re-signed with the dev certificate without a prompt, installed `~/Applications/MacClipboard-Dev.app` with its apple-events entitlement, removed the DerivedData product and launched `Dev build 0.2.0 (45)`, whose `[Install]` line found no duplicates.
+
 ### 2026-12-06 - Every launch re-stamped the newest clip with "now" and the wrong app
 
 - Source: P0 from `BACKLOG.md`.

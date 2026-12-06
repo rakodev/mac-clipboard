@@ -102,6 +102,23 @@ class StoreBackedTestCase: XCTestCase {
     }
 }
 
+extension XCTestCase {
+    /// A defaults suite of the test's own, since the standard domain is the developer's copy of the
+    /// app. A suite named by an absolute path is kept at that path, not in ~/Library/Preferences,
+    /// where even a removed suite leaves an empty plist behind for good.
+    func makeTestDefaults() throws -> UserDefaults {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacClipboardTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suiteName = directory.appendingPathComponent("Defaults").path
+        addTeardownBlock {
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+            try FileManager.default.removeItem(at: directory)
+        }
+        return try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    }
+}
+
 /// The seam itself, rather than anything it protects.
 final class StoreLocationTests: XCTestCase {
 
@@ -113,6 +130,28 @@ final class StoreLocationTests: XCTestCase {
             BuildInfo.isHostingTests,
             "a test run is no longer detected as one, so nothing is stopping a test from opening the user's history"
         )
+    }
+
+    /// The premise `makeTestDefaults()` rests on. Were a path read as a plain suite name, every test's
+    /// suite would be back in ~/Library/Preferences with nothing failing.
+    func testASuiteNamedByAPathIsKeptAtThatPath() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacClipboardTests-\(UUID().uuidString)", isDirectory: true)
+        let suiteName = directory.appendingPathComponent("Defaults").path
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        try XCTUnwrap(UserDefaults(suiteName: suiteName)).set(true, forKey: "written")
+
+        let file = suiteName + ".plist"
+        let deadline = Date().addingTimeInterval(2)
+        while !FileManager.default.fileExists(atPath: file), Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file), "a suite named \(suiteName) is not stored there")
     }
 
     /// A dev build's store, which is what a test host would otherwise open, is a folder of its own.
@@ -294,6 +333,29 @@ final class ImageStorageTests: StoreBackedTestCase {
     }
 }
 
+/// Nothing reads the store's change history, so maintenance keeps none of it older than a day.
+final class ChangeHistoryTests: StoreBackedTestCase {
+    func testOldChangeHistoryIsPurgedAndNoRowWithIt() throws {
+        let item = saveText("kept")
+        XCTAssertFalse(try historyTransactions().isEmpty, "saving should record history")
+
+        persistence.purgeHistory()
+        XCTAssertFalse(try historyTransactions().isEmpty, "history from the last day should stay")
+
+        persistence.purgeHistory(olderThan: 0)
+        XCTAssertTrue(try historyTransactions().isEmpty)
+        XCTAssertEqual(storedIDs(), [item.id])
+    }
+
+    private func historyTransactions() throws -> [NSPersistentHistoryTransaction] {
+        let context = persistence.persistentContainer.newBackgroundContext()
+        return try context.performAndWait {
+            let result = try context.execute(NSPersistentHistoryChangeRequest.fetchHistory(after: .distantPast))
+            return (result as? NSPersistentHistoryResult)?.result as? [NSPersistentHistoryTransaction] ?? []
+        }
+    }
+}
+
 /// The numbers the app puts in front of a user before deleting their history. A count that is
 /// wrong in either direction is worse than no count: too low and the confirmation understates what
 /// it takes, too high and it claims favorites it will not touch.
@@ -332,22 +394,16 @@ final class SavedHistorySummaryTests: StoreBackedTestCase {
 /// process is gone. The delete therefore has to be finished before the call returns, not started.
 final class QuitTimeHistoryClearTests: StoreBackedTestCase {
     private var preferences: UserPreferencesManager!
-    private var suiteName: String!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        suiteName = "MacClipboardTests-\(UUID().uuidString)"
-        preferences = UserPreferencesManager(defaults: try XCTUnwrap(UserDefaults(suiteName: suiteName)))
+        preferences = UserPreferencesManager(defaults: try makeTestDefaults())
         preferences.capturePaused = true
         preferences.imageStorageCompacted = true
     }
 
     override func tearDownWithError() throws {
         preferences = nil
-        if let suiteName {
-            UserDefaults.standard.removePersistentDomain(forName: suiteName)
-        }
-        suiteName = nil
         try super.tearDownWithError()
     }
 
@@ -473,7 +529,6 @@ private final class RecordingPersistenceManager: PersistenceManager {
 final class ClipboardMonitorPersistenceTests: StoreBackedTestCase {
     private var recording: RecordingPersistenceManager!
     private var preferences: UserPreferencesManager!
-    private var suiteName: String!
 
     override func makePersistenceManager(storeDirectory: URL) -> PersistenceManager {
         let manager = RecordingPersistenceManager(storeLocation: .directory(storeDirectory))
@@ -484,8 +539,7 @@ final class ClipboardMonitorPersistenceTests: StoreBackedTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
 
-        suiteName = "MacClipboardTests-\(UUID().uuidString)"
-        preferences = UserPreferencesManager(defaults: try XCTUnwrap(UserDefaults(suiteName: suiteName)))
+        preferences = UserPreferencesManager(defaults: try makeTestDefaults())
         // Capture stays off for the length of the test. A monitor that polled would record
         // whatever the developer happened to copy while the suite ran, which is both a surprise
         // in the assertions and their clipboard in a test fixture.
@@ -498,10 +552,6 @@ final class ClipboardMonitorPersistenceTests: StoreBackedTestCase {
     override func tearDownWithError() throws {
         preferences = nil
         recording = nil
-        if let suiteName {
-            UserDefaults.standard.removePersistentDomain(forName: suiteName)
-        }
-        suiteName = nil
         try super.tearDownWithError()
     }
 
@@ -684,5 +734,13 @@ final class ClipboardMonitorPersistenceTests: StoreBackedTestCase {
         try waitUntil("the clear to reach memory and the store") {
             monitor.clipboardHistory.map(\.id) == [favorite.id] && self.storedIDs() == [favorite.id]
         }
+    }
+}
+
+final class StoredContentTypeTests: XCTestCase {
+    /// Stored rows hold these numbers, so changing one would misread every saved clip.
+    func testEachContentTypeKeepsItsStoredNumber() {
+        XCTAssertEqual([ClipboardContentType.text, .image, .file].map(\.rawValue), [0, 1, 2])
+        XCTAssertEqual([0, 1, 2].compactMap(ClipboardContentType.init(rawValue:)), [.text, .image, .file])
     }
 }

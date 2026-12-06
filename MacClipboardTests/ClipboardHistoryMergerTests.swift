@@ -370,3 +370,87 @@ final class ClipboardDeletionConfirmationContentTests: XCTestCase {
         )
     }
 }
+final class ClipboardPreviewImageSizeTests: XCTestCase {
+    /// A Retina screenshot has twice as many pixels as points across, and the preview counts pixels.
+    func testTheSizeIsTheBitmapsPixelsNotItsPoints() throws {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 200, pixelsHigh: 100, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        bitmap.size = NSSize(width: 100, height: 50)
+        let image = NSImage(size: bitmap.size)
+        image.addRepresentation(bitmap)
+
+        XCTAssertEqual(ClipboardCompactPreviewView.dimensions(of: image), "200 × 100 px")
+    }
+}
+
+/// Images are compared and drawn in rows through what each item works out once.
+final class ClipboardImageMemoTests: XCTestCase {
+    func testTheSamePictureDecodedTwiceIsOneClipAndAOnePixelChangeIsNot() {
+        let original = item(Self.image(changing: false))
+        let sameAgain = item(Self.image(changing: false))
+        let onePixelOff = item(Self.image(changing: true))
+
+        XCTAssertTrue(original.contentEquals(sameAgain))
+        XCTAssertFalse(original.contentEquals(onePixelOff))
+    }
+
+    /// A reload from the store is another instance, and the digest follows the instance the item holds.
+    func testAnImageThatComesBackAsAnotherInstanceIsComparedByThatInstance() {
+        var reloaded = item(Self.image(changing: false))
+        let onePixelOff = item(Self.image(changing: true))
+        XCTAssertFalse(reloaded.contentEquals(onePixelOff))
+
+        reloaded.content = Self.image(changing: true)
+
+        XCTAssertTrue(reloaded.contentEquals(onePixelOff))
+    }
+
+    func testTheRowThumbnailIsSmallAndMadeOnce() throws {
+        let image = Self.image(changing: false)
+        let item = item(image)
+
+        let thumbnail = try XCTUnwrap(item.rowThumbnail(of: image))
+        let copy = item
+        XCTAssertTrue(copy.rowThumbnail(of: image) === thumbnail, "a copy of the item made its own thumbnail")
+        XCTAssertEqual(thumbnail.size, NSSize(width: 28, height: 28))
+        XCTAssertEqual(thumbnail.representations.first?.pixelsWide, 56)
+    }
+
+    private func item(_ image: NSImage) -> ClipboardItem {
+        ClipboardItem(id: UUID(), content: image, type: .image, timestamp: Date())
+    }
+
+    /// 64 × 48 pixels of one colour, or of the same colour with one pixel changed.
+    private static func image(changing: Bool) -> NSImage {
+        let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 48, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        )!
+        for x in 0..<64 {
+            for y in 0..<48 {
+                bitmap.setColor(NSColor(deviceRed: 0.2, green: 0.4, blue: 0.6, alpha: 1), atX: x, y: y)
+            }
+        }
+        if changing {
+            bitmap.setColor(NSColor(deviceRed: 1, green: 0, blue: 0, alpha: 1), atX: 10, y: 10)
+        }
+        let image = NSImage(size: NSSize(width: 64, height: 48))
+        image.addRepresentation(bitmap)
+        return image
+    }
+}
+
+final class ClipboardItemPreviewTextTests: XCTestCase {
+    func testThePreviewIsTheFirstLineUpToAHundredCharacters() {
+        XCTAssertEqual(text("first\nsecond").previewText, "first")
+        XCTAssertEqual(text("windows\r\nline").previewText, "windows")
+        XCTAssertEqual(text("\nafter a blank first line").previewText, "")
+        XCTAssertEqual(text(String(repeating: "a", count: 150) + "\nb").previewText, String(repeating: "a", count: 100))
+    }
+
+    private func text(_ content: String) -> ClipboardItem {
+        ClipboardItem(id: UUID(), content: content, type: .text, timestamp: Date())
+    }
+}

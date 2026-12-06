@@ -9,6 +9,70 @@ final class SensitiveContentDetectorTests: XCTestCase {
         XCTAssertTrue(SensitiveContentDetector.matchesSensitivePattern("postgres://user:secret@example.com/db"))
     }
 
+    // MARK: - Every pattern
+
+    func testEveryPatternCompiles() {
+        XCTAssertEqual(SensitiveContentDetector.compiledSensitivePatterns.count, SensitiveContentDetector.sensitivePatterns.count)
+        XCTAssertEqual(SensitiveContentDetector.compiledNonPasswordPatterns.count, SensitiveContentDetector.nonPasswordPatterns.count)
+    }
+
+    func testEverySecretPatternCatchesItsExampleAndNotItsNearMiss() {
+        check(SensitiveContentDetector.compiledSensitivePatterns, against: Self.secretExamples)
+    }
+
+    func testEveryNotAPasswordPatternCatchesItsExampleAndNotItsNearMiss() {
+        check(SensitiveContentDetector.compiledNonPasswordPatterns, against: Self.notAPasswordExamples)
+    }
+
+    private func check(
+        _ patterns: [(regex: NSRegularExpression, description: String)],
+        against examples: [String: (match: String, miss: String)]
+    ) {
+        for (regex, description) in patterns {
+            guard let example = examples[description] else {
+                XCTFail("\(description) has no example to match and no near miss")
+                continue
+            }
+            XCTAssertNotNil(regex.firstMatch(in: example.match, range: NSRange(example.match.startIndex..., in: example.match)), description)
+            XCTAssertNil(regex.firstMatch(in: example.miss, range: NSRange(example.miss.startIndex..., in: example.miss)), description)
+        }
+    }
+
+    private static func run(_ count: Int, of character: Character = "a") -> String {
+        String(repeating: character, count: count)
+    }
+
+    /// Built at run time, so no token-shaped string sits in the source.
+    private static let secretExamples: [String: (match: String, miss: String)] = [
+        "API key": ("sk-" + run(24), "sk-" + run(8)),
+        "AWS Access Key": ("AKIA" + run(16, of: "A"), "AKIA" + run(8, of: "A")),
+        "JWT token": ("eyJ" + "hdr.eyJ" + "body.sig", "eyJ" + "hdr"),
+        "Private key": ("-----BEGIN RSA " + "PRIVATE KEY-----", "-----BEGIN PUBLIC KEY-----"),
+        "GitHub PAT": ("ghp_" + run(36), "ghp_" + run(20)),
+        "GitHub OAuth token": ("gho_" + run(36), "gho_" + run(20)),
+        "GitHub server token": ("ghs_" + run(36), "ghs_" + run(20)),
+        "GitHub fine-grained PAT": ("github_pat_" + run(22), "github_pat_" + run(10)),
+        "Generic secret": ("password = " + run(10), "password = short"),
+        "Database connection string": ("postgres://" + "user:pass@host", "postgres://host/db"),
+        "Slack token": ("xoxb-" + "123-abc", "xoxz-123-abc"),
+        "Google API key": ("AIza" + run(35), "AIza" + run(20)),
+        "Heroku API key": ("heroku " + "01234567-89AB-CDEF-0123-456789ABCDEF", "heroku is not a key"),
+    ]
+
+    private static let notAPasswordExamples: [String: (match: String, miss: String)] = [
+        "URL": ("https://example.com", "see https://example.com"),
+        "Email": ("someone@example.com", "someone@localhost"),
+        "File path": ("~/Documents", "Documents/file"),
+        "UUID": ("123e4567-e89b-12d3-a456-426614174000", "123e4567-e89b-12d3-a456"),
+        "IPv4": ("192.168.1.1:8080", "192.168.1"),
+        "IPv6": ("fe80::1", "fe80"),
+        "MAC address": ("00:1A:2B:3C:4D:5E", "00:1A:2B:3C:4D"),
+        "ISO date": ("2026-12-06T02:50:00", "06-12-2026"),
+        "Version": ("v1.2.3-beta.1", "1.2"),
+        "Domain": ("mail.example.com", "example"),
+        "Phone number": ("+31 20 123 4567", "call me"),
+    ]
+
     func testPasswordLikeDetectionAndFalsePositives() {
         XCTAssertTrue(SensitiveContentDetector.looksLikePassword("Aabbcc11!!"))
         XCTAssertFalse(SensitiveContentDetector.looksLikePassword("https://example.com/Aabbcc11!!"))

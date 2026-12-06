@@ -7,20 +7,14 @@ import XCTest
 /// own clipboard.
 final class ResetToDefaultsTests: XCTestCase {
     private var preferences: UserPreferencesManager!
-    private var suiteName: String!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        suiteName = "MacClipboardTests-\(UUID().uuidString)"
-        preferences = UserPreferencesManager(defaults: try XCTUnwrap(UserDefaults(suiteName: suiteName)))
+        preferences = UserPreferencesManager(defaults: try makeTestDefaults())
     }
 
     override func tearDownWithError() throws {
         preferences = nil
-        if let suiteName {
-            UserDefaults.standard.removePersistentDomain(forName: suiteName)
-        }
-        suiteName = nil
         try super.tearDownWithError()
     }
 
@@ -58,7 +52,6 @@ final class ResetToDefaultsTests: XCTestCase {
 
     func testResetStillRestoresTheLookAndTheControls() {
         preferences.hotKeyEnabled = false
-        preferences.showImagePreviews = false
         preferences.shortcutsEnabled = false
         preferences.appearance = .dark
 
@@ -66,7 +59,6 @@ final class ResetToDefaultsTests: XCTestCase {
 
         XCTAssertTrue(preferences.hotKeyEnabled)
         XCTAssertEqual(preferences.globalHotkey, .defaultForCurrentBuild)
-        XCTAssertTrue(preferences.showImagePreviews)
         XCTAssertTrue(preferences.shortcutsEnabled)
         XCTAssertEqual(preferences.appearance, .default)
     }

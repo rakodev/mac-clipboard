@@ -187,8 +187,10 @@ enum GlobalHotkeyKey {
     /// The alternative, a table of key codes to letters, is a table of one layout: key code 6 is Z
     /// on a US keyboard and W on a French one, and a recorder that told a French user they had
     /// pressed Z would be wrong about the key they are looking at.
-    private static func layoutCharacter(for keyCode: UInt32) -> String? {
-        guard let layoutData = currentKeyboardLayoutData() else { return nil }
+    private static func layoutCharacter(
+        for keyCode: UInt32, commandHeld: Bool = false, in layoutData: Data? = currentKeyboardLayoutData()
+    ) -> String? {
+        guard let layoutData else { return nil }
 
         var deadKeyState: UInt32 = 0
         var characters = [UniChar](repeating: 0, count: 4)
@@ -202,7 +204,7 @@ enum GlobalHotkeyKey {
                 layout,
                 UInt16(keyCode),
                 UInt16(kUCKeyActionDisplay),
-                0,
+                commandHeld ? UInt32(cmdKey >> 8) & 0xFF : 0,
                 UInt32(LMGetKbdType()),
                 OptionBits(kUCKeyTranslateNoDeadKeysBit),
                 &deadKeyState,
@@ -224,6 +226,23 @@ enum GlobalHotkeyKey {
         }
 
         return translated.uppercased()
+    }
+
+    /// The key that types V with ⌘ held on the current layout, so a paste is ⌘V wherever the V is:
+    /// on Dvorak that is the key a US keyboard calls period. Asked with ⌘ held because some layouts,
+    /// "Dvorak - QWERTY ⌘" among them, turn into QWERTY under ⌘.
+    static func pasteKeyCode() -> UInt32 {
+        guard let layoutData = currentKeyboardLayoutData() else { return GlobalHotkeyShortcut.vKeyCode }
+        return keyCode(typing: "v") { layoutCharacter(for: $0, commandHeld: true, in: layoutData) }
+            ?? GlobalHotkeyShortcut.vKeyCode
+    }
+
+    /// The first key `characterFor` says types `character`, trying the US position first.
+    static func keyCode(typing character: String, characterFor: (UInt32) -> String?) -> UInt32? {
+        let candidates = [GlobalHotkeyShortcut.vKeyCode] + (UInt32(0)..<128).filter {
+            $0 != GlobalHotkeyShortcut.vKeyCode && specialLabels[$0] == nil && !isFunctionKey($0)
+        }
+        return candidates.first { characterFor($0)?.lowercased() == character.lowercased() }
     }
 
     /// The current layout, falling back to an ASCII-capable one. An input source can be selected

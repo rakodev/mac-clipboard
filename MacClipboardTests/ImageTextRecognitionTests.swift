@@ -224,13 +224,11 @@ final class ClipboardImageTextRecognitionTests: XCTestCase {
 /// fixture image correctly.
 final class ClipboardMonitorTextRecognitionTests: StoreBackedTestCase {
     private var preferences: UserPreferencesManager!
-    private var suiteName: String!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
 
-        suiteName = "MacClipboardTests-\(UUID().uuidString)"
-        preferences = UserPreferencesManager(defaults: try XCTUnwrap(UserDefaults(suiteName: suiteName)))
+        preferences = UserPreferencesManager(defaults: try makeTestDefaults())
         // Capture off for the length of the test, and the one-time image re-encode already done:
         // both would otherwise run against this store while the assertions do.
         preferences.capturePaused = true
@@ -239,10 +237,6 @@ final class ClipboardMonitorTextRecognitionTests: StoreBackedTestCase {
 
     override func tearDownWithError() throws {
         preferences = nil
-        if let suiteName {
-            UserDefaults.standard.removePersistentDomain(forName: suiteName)
-        }
-        suiteName = nil
         try super.tearDownWithError()
     }
 

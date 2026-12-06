@@ -5,8 +5,8 @@ import UniformTypeIdentifiers
 /// Writes the user's favorites out as a single archive containing `favorites.json` and, when
 /// there are image favorites, an `images/` folder beside it.
 ///
-/// An archive rather than one JSON file, because images are stored as TIFF and run to megabytes
-/// each: base64 inside the JSON would add a third on top and produce a file no editor will open.
+/// An archive rather than one JSON file, because images run to megabytes each: base64 inside the
+/// JSON would add a third on top and produce a file no editor will open.
 /// Keeping the pictures alongside as PNGs leaves the JSON readable and the images openable by
 /// double-click. Always an archive, even for text-only favorites, so there is a single output
 /// shape to describe and a single path to maintain.

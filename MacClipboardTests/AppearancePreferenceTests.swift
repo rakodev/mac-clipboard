@@ -75,7 +75,7 @@ final class AppearancePreferenceTests: XCTestCase {
     // MARK: - Round Trip Through Preferences
 
     func testPreferenceSurvivesARelaunch() throws {
-        let defaults = try makeDefaults()
+        let defaults = try makeTestDefaults()
 
         UserPreferencesManager(defaults: defaults).appearance = .dark
 
@@ -83,20 +83,20 @@ final class AppearancePreferenceTests: XCTestCase {
     }
 
     func testPreferenceDefaultsToTheSystemWithNothingStored() throws {
-        let defaults = try makeDefaults()
+        let defaults = try makeTestDefaults()
 
         XCTAssertEqual(UserPreferencesManager(defaults: defaults).appearance, .system)
     }
 
     func testStoredRubbishReadsAsTheSystem() throws {
-        let defaults = try makeDefaults()
+        let defaults = try makeTestDefaults()
         defaults.set("solarized", forKey: "appearance")
 
         XCTAssertEqual(UserPreferencesManager(defaults: defaults).appearance, .system)
     }
 
     func testResetGoesBackToTheSystem() throws {
-        let defaults = try makeDefaults()
+        let defaults = try makeTestDefaults()
         let preferences = UserPreferencesManager(defaults: defaults)
         preferences.appearance = .light
 
@@ -104,18 +104,5 @@ final class AppearancePreferenceTests: XCTestCase {
 
         XCTAssertEqual(preferences.appearance, .system)
         XCTAssertEqual(UserPreferencesManager(defaults: defaults).appearance, .system)
-    }
-
-    // MARK: - Helpers
-
-    /// A suite of its own per test, for the reason `UserPreferencesManager` takes a `UserDefaults` at
-    /// all: the standard domain is the developer's own copy of the app.
-    private func makeDefaults() throws -> UserDefaults {
-        let suiteName = "com.macclipboard.tests.appearance.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        addTeardownBlock {
-            defaults.removePersistentDomain(forName: suiteName)
-        }
-        return defaults
     }
 }

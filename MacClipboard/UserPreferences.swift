@@ -12,7 +12,6 @@ class UserPreferencesManager: ObservableObject {
         static let hotKeyEnabled = "hotKeyEnabled"
         static let globalHotkeyKeyCode = "globalHotkeyKeyCode"
         static let globalHotkeyModifiers = "globalHotkeyModifiers"
-        static let showImagePreviews = "showImagePreviews"
         static let appearance = "appearance"
         static let autoStartEnabled = "autoStartEnabled"
         static let persistenceEnabled = "persistenceEnabled"
@@ -90,13 +89,6 @@ class UserPreferencesManager: ObservableObject {
         return shortcut.isValid ? shortcut : nil
     }
 
-    // Whether to show image previews
-    @Published var showImagePreviews: Bool {
-        didSet {
-            defaults.set(showImagePreviews, forKey: Keys.showImagePreviews)
-        }
-    }
-    
     /// Whether the app follows the Mac's Light/Dark setting, or stays in one of them.
     ///
     /// Stored as the raw string rather than an index, so a case added or reordered later cannot
@@ -320,7 +312,6 @@ class UserPreferencesManager: ObservableObject {
         self.maxClipboardItems = max(Self.minClipboardItems, min(Self.maxClipboardItems, savedMaxItems))
         self.hotKeyEnabled = defaults.object(forKey: Keys.hotKeyEnabled) as? Bool ?? true
         self.globalHotkey = Self.storedGlobalHotkey(in: defaults) ?? .defaultForCurrentBuild
-        self.showImagePreviews = defaults.object(forKey: Keys.showImagePreviews) as? Bool ?? true
         self.appearance = AppearancePreference.stored(defaults.string(forKey: Keys.appearance))
         self.autoStartEnabled = defaults.object(forKey: Keys.autoStartEnabled) as? Bool ?? true
         
@@ -365,7 +356,6 @@ class UserPreferencesManager: ObservableObject {
     func resetToDefaults() {
         hotKeyEnabled = true
         globalHotkey = .defaultForCurrentBuild
-        showImagePreviews = true
         appearance = .default
         shortcutsEnabled = true
     }

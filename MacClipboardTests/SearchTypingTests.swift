@@ -184,6 +184,17 @@ final class SearchTypingTests: XCTestCase {
         XCTAssertEqual(outcome(characters: "", keyCode: keyP), .shortcut)
     }
 
+    // MARK: - What the popover leaves to the main menu
+
+    @MainActor
+    func testCommandCommaOpensNoEmptySettingsWindow() {
+        // The table declines ⌘, and leaves it to the main menu, where SwiftUI's placeholder Settings
+        // scene would answer it with an empty window.
+        let items = NSApp.mainMenu?.items.flatMap { $0.submenu?.items ?? [] } ?? []
+        XCTAssertFalse(items.isEmpty, "the test host built no main menu to check")
+        XCTAssertFalse(items.contains { $0.keyEquivalent == "," }, "⌘, opens SwiftUI's empty Settings window")
+    }
+
     // MARK: - Helpers
 
     private let keyP: UInt16 = 35

@@ -13,9 +13,11 @@ struct MacClipboardApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     
     var body: some Scene {
+        // An App needs a scene; its "Settings…" item would answer ⌘, with this empty view.
         Settings {
             EmptyView()
         }
+        .commands { CommandGroup(replacing: .appSettings) {} }
     }
 }
 
