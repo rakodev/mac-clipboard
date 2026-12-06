@@ -36,7 +36,7 @@ make dev              # Debug build only (no run)
 make clean            # Clean build artifacts
 
 # Release build (requires Developer ID certificate)
-./build.sh release    # Full release: build, sign, notarize, create DMG/ZIP
+./build.sh release    # Preflight, build, notarize, then publish (DISTRIBUTION.md)
 
 # Housekeeping
 ./scripts/clean-dev-artifacts.sh          # Report stray copies of the app
@@ -67,7 +67,10 @@ MacClipboard/
 ├── UserPreferences.swift      # UserPreferencesManager singleton (UserDefaults)
 ├── PersistenceManager.swift   # Core Data stack, save/load items, image storage
 ├── PermissionManager.swift    # Accessibility permission handling
-├── UpdateService.swift        # Release check, ReleaseVersion, UpdateChecker (schedule + state)
+├── SoftwareUpdater.swift      # Sparkle: silent daily check, install and relaunch
+├── Info.plist                 # Sparkle's SU* keys, merged into the generated plist
+├── ClipboardSource.swift      # The app a clip came from, and its display name
+├── FavoritesExport.swift      # Export Favorites: favorites.json plus images/
 ├── ImageTextRecognition.swift # On-device OCR: the plan, the line ordering, the Vision request
 ├── AppInstallation.swift      # Install location, duplicate copies, signing identity
 ├── Logging.swift              # Debug/release logging utility
@@ -183,32 +186,23 @@ So the app handles it itself, and the cask backs it up:
   its executable path and waits for it to exit before `open`. `postflight` comes from the *new*
   cask, so a cask fix reaches users who are still on the old app.
 
-## An Update Is Announced, Never Imposed
+## Updates Are Silent and Mandatory
 
-`UpdateService` performs a check; `UpdateChecker` decides when to run one and remembers the answer.
-Everything the user sees is a reader of one published property, `UpdateChecker.availableUpdate`, so
-the three surfaces cannot disagree: the menu bar icon badge (a template dot, visible from any app),
-the popover banner (version, action, and Skip), and the Settings footer row.
+Release builds update themselves with Sparkle 2 (owner decision 2026-12-05, as MacStats does): no
+prompt, badge, banner, menu item or setting, and none may be added. `SoftwareUpdater`, started from
+`AppDelegate`, forces automatic checks and downloads on each launch, installs a downloaded update and
+relaunches once the popover is closed with no unsaved edit, and never shows Sparkle UI; one it
+cannot install unattended (no write access) is skipped and logged until the next launch. It never
+joins the in-place-update poll's relaunch and stops that poll before installing; Sparkle quits the
+app before replacing the bundle, so `Diagnosis.updatedInPlace` cannot fire for it. Dev
+builds and the test host never start it. The `SU*` keys (feed
+`https://github.com/rakodev/mac-clipboard/releases/latest/download/appcast.xml`, daily, no system
+profile) live in `MacClipboard/Info.plist`; the daily appcast fetch is the app's only unprompted
+network call and carries nothing about the clipboard.
 
-Four rules, and each one is a thing that was explicitly asked for:
-
-- **A background check never opens a window.** A modal `NSAlert` appears only when the user pressed
-  "Check for Updates" themselves, because then they are owed an answer including "you are up to
-  date". `check(userInitiated:completion:)` takes the flag but shows nothing itself; the caller
-  decides. Never add an alert to the automatic path.
-- **The automatic check is switchable off, and says what it sends.** It is the only thing the app
-  does over the network unasked, in an app that sells itself on the clipboard staying local, so
-  `automaticUpdateChecksEnabled` and the Settings copy next to it are load-bearing rather than
-  polite. Dev builds never check automatically; `run.sh` is how they update.
-- **Nothing is downloaded or installed automatically.** A check sets state; the user acts. A
-  Homebrew install is handed `brew upgrade --cask macclipboard` instead of a DMG, because a manual
-  download over a cask-managed copy makes the next `brew upgrade` walk the app backwards.
-- **The badge comes from disk before it comes from the network.** `start()` restores
-  `lastSeenLatestVersion` first, so the dot is right at launch rather than ten seconds into it.
-
-Version comparison goes through `ReleaseVersion`, which understands prereleases: the old
-`compactMap { Int($0) }` read `0.1.25-beta.1` as `[0, 1]` and called it older than `0.1.24`. Design
-notes, including the scheduling and skip rules, are in `docs/DEVELOPMENT.md`.
+`SUPublicEDKey` is the EdDSA key MacStats signs with, in the release machine's login keychain.
+Losing it strands every installed copy (DISTRIBUTION.md, "Updates (Sparkle)"). `build.sh release`
+checks it in preflight, signs the ZIP, verifies the signature and publishes `appcast.xml` beside it.
 
 ## Editing a Copy Never Touches the Original
 
@@ -318,8 +312,8 @@ Four rules of its own:
 
 `isRecognizedText` marks the item in the row and the preview. It is an attribute rather than a note
 because the note field is the user's, and rather than a display-time derivation because provenance is
-not content. The recognition is on device with no entitlement and no network; the update check
-remains the app's only unprompted network call. Design notes are in `docs/DEVELOPMENT.md`.
+not content. The recognition is on device with no entitlement and no network; Sparkle's appcast
+fetch remains the app's only unprompted network call. Design notes are in `docs/DEVELOPMENT.md`.
 
 ## A Clip Records Which App It Came From, and That Is a Guess
 
@@ -717,11 +711,6 @@ Settings stored in UserDefaults via `UserPreferencesManager`:
 - `capturePaused`: Bool (default: false), capture switched off by the user until they switch it
   back on; written only by `ClipboardMonitor.setCapturePaused`
 - `clearHistoryOnQuit`: Bool (default: false), the saved history is deleted on an orderly quit
-- `automaticUpdateChecksEnabled`: Bool (default: true), asks GitHub for the latest release tag once
-  a day; the only unprompted network call, and the reason it is switchable
-- `lastUpdateCheckDate`, `lastSeenLatestVersion`, `skippedUpdateVersion`: not toggles, the update
-  check's own state. The version is cached so the badge is right at launch; the skip hides one
-  version and nothing newer
 
 `resetToDefaults()` restores only how the app looks and is driven: the hotkey, shortcuts, previews
 and appearance. What is recorded, kept and sent, and launch at login, stay as the user set them.
@@ -795,18 +784,6 @@ console:
 - [ ] The Settings copy under Never save clips from these apps names the new interval, since it
       interpolates it
 
-When modifying the update check:
-- [ ] With a newer version cached, the menu bar icon shows a dot, the popover shows a banner naming
-      the version, and the Settings footer says "Update to vX.Y.Z"
-- [ ] None of the three interrupts anything: no alert appears at launch or while working
-- [ ] Skip clears all three at once, and a newer version brings them back
-- [ ] "Check for Updates" while already current says so in an alert, which is the one modal allowed
-- [ ] With automatic checks off, no request is made and the manual check still works
-- [ ] A paused capture plus an available update shows both the slash and the dot, and the
-      accessibility label names both
-- [ ] On a Homebrew install the action copies `brew upgrade --cask macclipboard` instead of opening
-      the release page
-
 When modifying the global hotkey: the checklist is in `docs/DEVELOPMENT.md`.
 
 When modifying search or the popover's key handling:
@@ -825,7 +802,7 @@ When modifying search or the popover's key handling:
 When modifying the appearance override:
 - [ ] With the Mac set to light, picking Dark turns the popover, Settings, the right-click menu and
       an alert dark straight away, without reopening anything, and the reverse on a dark Mac
-- [ ] The menu bar icon stays readable in both, and still shows the pause slash and the update dot
+- [ ] The menu bar icon stays readable in both, and still shows the pause slash
 - [ ] The choice survives a relaunch, and Reset puts it back to System
 - [ ] On System, switching the Mac between light and dark still carries the app with it
 
@@ -998,4 +975,4 @@ the only check that needs both the signature and the ticket to be there.
 | Change the recorded source app | `ClipboardSource.swift`, `ClipboardMonitor.swift` (`captureRead`), `ContentView.swift` (`ClipboardSourceAppIcon`, `sourceApp`, `searchForSourceApp`) |
 | Modify menu bar behavior | `MenuBarController.swift` |
 | Change the app icon | `scripts/make-app-icon.swift`, then re-run it; the PNGs it writes into `Assets.xcassets/AppIcon.appiconset` are checked in, and no SF Symbol may be used in an app icon |
-| Change the update check or how it is announced | `UpdateService.swift` (`UpdateChecker`), `MenuBarController.swift` (badge, menu item, alert), `ContentView.swift` (`updateAvailableBanner`), `SettingsView.swift` (`updateStatusControl`) |
+| Change how updates are installed | `SoftwareUpdater.swift`, `Info.plist` (`SU*` keys), `build.sh` (signing and the appcast), `DISTRIBUTION.md` |

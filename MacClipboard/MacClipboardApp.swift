@@ -40,6 +40,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         handleAccessibilityPermissions()
         checkInstallationHygiene()
         startWatchingForInPlaceUpdate()
+        // The two relaunch paths never overlap: Sparkle's waits out one the in-place poll has begun, and
+        // stops the poll before its own. It also waits while the popover is in use, which a quit would lose.
+        SoftwareUpdater.shared.start(
+            canRelaunch: { [weak self] in
+                guard let self, !self.didRelaunchAfterUpdate else { return false }
+                return !(self.menuBarController?.isInUse ?? false)
+            },
+            onWillInstall: { [weak self] in
+                self?.didRelaunchAfterUpdate = true
+                self?.updateWatchTimer?.invalidate()
+                self?.updateWatchTimer = nil
+            }
+        )
 
         NotificationCenter.default.addObserver(
             self,

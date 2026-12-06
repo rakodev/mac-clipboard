@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Merged into the generated Info.plist (GENERATE_INFOPLIST_FILE); only Sparkle's keys live here.
+	     SUPublicEDKey is the public half of the EdDSA key in the release machine's keychain, the one
+	     MacStats signs with too (DISTRIBUTION.md, "Updates (Sparkle)"). -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/rakodev/mac-clipboard/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>5jnNzvRae1rIHAAgqg3usp19qhKT7PgVqA75bXjHMbw=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
+	<!-- Without it Sparkle derives this from the user's SUEnableAutomaticChecks default, and a stale NO there
+	     would make SoftwareUpdater's forced automaticallyDownloadsUpdates a silent no-op. -->
+	<key>SUAllowsAutomaticUpdates</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+</dict>
+</plist>

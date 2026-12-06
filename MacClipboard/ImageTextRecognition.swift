@@ -162,8 +162,8 @@ protocol ImageTextRecognizing {
 ///
 /// `VNRecognizeTextRequest` runs locally, needs no entitlement and sends nothing anywhere, which is
 /// what lets an app whose whole claim is that your clipboard history stays on your own Mac offer
-/// this at all. The update check remains the only thing the app does over the network unasked; see
-/// `UpdateService`.
+/// this at all. Sparkle's daily update check remains the only thing the app does over the network
+/// unasked; see `SoftwareUpdater`.
 struct VisionImageTextRecognizer: ImageTextRecognizing {
     enum Failure: LocalizedError {
         case unreadableImage

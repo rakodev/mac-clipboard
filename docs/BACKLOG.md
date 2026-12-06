@@ -62,6 +62,7 @@ triage declined (iCloud sync, a paste stack, tags, full history import and expor
 
 ### P1 - Release script: never publish an un-notarized build or a broken cask
 
+- Status: In progress (claude-64, 2026-12-06)
 - Area: `build.sh` in release mode, and the Homebrew tap commit it pushes.
 - Evidence:
   - Missing notarization credentials only warn, even in release mode, and the run goes on to tag,
@@ -84,6 +85,7 @@ triage declined (iCloud sync, a paste stack, tags, full history import and expor
 
 ### P1 - Update silently and mandatorily with Sparkle, as MacStats does
 
+- Status: In progress (claude-64, 2026-12-06)
 - Area: `UpdateService.swift` (`UpdateService`, `UpdateChecker`, `ReleaseVersion`), the badge, menu
   item and alert in `MenuBarController.swift`, `updateAvailableBanner` in `ContentView.swift`,
   `updateStatusControl` and the automatic-check toggle in `SettingsView.swift`, the update keys in
@@ -218,7 +220,7 @@ triage declined (iCloud sync, a paste stack, tags, full history import and expor
 - Evidence: nothing shows the UI without touching real state. The `ContentView` preview
   (ContentView.swift:3993-3998) builds two live `ClipboardMonitor()`s over
   `PersistenceManager.shared`, which is the dev store, polling the real pasteboard, plus a live
-  `MenuBarController` with a status item, the dev build's ⌘⇧⌥V hotkey and the update checker;
+  `MenuBarController` with a status item and the dev build's ⌘⇧⌥V hotkey;
   `ContentView` cannot be built without that controller (:430, 493-498). `./run.sh` replaces the
   owner's dev copy, and the ad hoc `.debug` builds share its `MacClipboard (Dev)` store and hotkey
   (BuildInfo.swift:31, PersistenceManager.swift:85-91). The design items below depend on this one.

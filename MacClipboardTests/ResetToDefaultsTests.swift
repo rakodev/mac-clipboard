@@ -33,7 +33,6 @@ final class ResetToDefaultsTests: XCTestCase {
         preferences.skipConcealedClips = true
         preferences.addExcludedApp("com.example.bank")
         preferences.capturePaused = true
-        preferences.automaticUpdateChecksEnabled = false
         preferences.maxClipboardItems = 50
         preferences.persistenceDays = 1
         preferences.imagePersistenceDays = 1
@@ -50,7 +49,6 @@ final class ResetToDefaultsTests: XCTestCase {
         XCTAssertTrue(preferences.skipConcealedClips, "Reset started recording password-manager clips again")
         XCTAssertEqual(preferences.excludedBundleIdentifiers, ["com.example.bank"])
         XCTAssertTrue(preferences.capturePaused, "Reset resumed capture")
-        XCTAssertFalse(preferences.automaticUpdateChecksEnabled, "Reset switched the unprompted network call back on")
         XCTAssertEqual(preferences.maxClipboardItems, 50, "Reset made the history longer")
         XCTAssertEqual(preferences.persistenceDays, 1, "Reset kept text for longer than the user chose")
         XCTAssertEqual(preferences.imagePersistenceDays, 1, "Reset kept images for longer than the user chose")

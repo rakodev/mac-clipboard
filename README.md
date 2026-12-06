@@ -50,7 +50,7 @@ Or in one command:
 brew install --cask rakodev/tap/macclipboard
 ```
 
-To update later:
+From 0.2.0 the app updates itself (see [Update](#update)). An older copy needs one last upgrade:
 
 ```bash
 brew update && brew upgrade --cask macclipboard
@@ -277,9 +277,16 @@ macOS 13.0 (Ventura) or later.
 
 ## Update
 
-If installed via Homebrew, run `brew update && brew upgrade --cask macclipboard` (see [Installation](#homebrew-recommended)).
+From 0.2.0, MacClipboard keeps itself up to date: once a day it checks for a new release and
+downloads it, then installs it and restarts itself, with no window and nothing to click. It waits
+while the popover is open or an edit is unsaved. The restart is a quit like any other: your settings
+and the history saved to disk are kept, and **Clear history when MacClipboard quits** applies as
+usual. There is no switch to turn this off.
 
-If installed manually, download the latest version from [GitHub Releases](https://github.com/rakodev/mac-clipboard/releases) and replace the app in your Applications folder.
+Before 0.2.0, update once by hand: `brew update && brew upgrade --cask macclipboard` if installed via
+Homebrew (see [Installation](#homebrew-recommended)), otherwise download the latest version from
+[GitHub Releases](https://github.com/rakodev/mac-clipboard/releases) and replace the app in your
+Applications folder.
 
 ## Uninstall
 
@@ -300,7 +307,9 @@ defaults delete com.macclipboard.app 2>/dev/null || true
 
 * **Clipboard data stays local**: Clipboard history is stored only on your Mac and is never synced or uploaded
 * **Local storage only**: History stored in `~/Library/Application Support/MacClipboard`
-* **Explicit update checks only**: The optional "Check for Updates" action contacts the GitHub Releases API; no clipboard content is sent
+* **One network request, for updates**: Once a day the app downloads its update feed from GitHub
+  Releases (and the new version when there is one). Nothing about your clipboard or your Mac is
+  sent: no system profile, no identifier. It is the only thing the app does over the network
 * **Text recognition runs on your Mac**: `Cmd+R` reads an image with Apple's on-device Vision framework. No image and no text leaves the machine, and it only runs when you ask
 * **Configurable retention**: Set how long items are kept (or disable persistence entirely)
 * **Exclusions**: Clips marked confidential by the source app, and clips from apps you name, can be

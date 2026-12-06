@@ -20,7 +20,6 @@
 		A0LOGGINGFILE00000000000001 /* Logging.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0LOGGINGFILE00000000000000 /* Logging.swift */; };
 		A0FAVEXPORT00000000000001 /* FavoritesExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0FAVEXPORT00000000000000 /* FavoritesExport.swift */; };
 		A0PERMISSIONMGR000000000001 /* PermissionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0PERMISSIONMGR000000000000 /* PermissionManager.swift */; };
-		A0UPDATESERVICE00000000001 /* UpdateService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0UPDATESERVICE00000000000 /* UpdateService.swift */; };
 		A0IMAGETEXTRECOG000000001 /* ImageTextRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0IMAGETEXTRECOG000000000 /* ImageTextRecognition.swift */; };
 		A0APPEARANCE000000000001 /* Appearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0APPEARANCE000000000000 /* Appearance.swift */; };
 		A0CLIPSOURCE000000000001 /* ClipboardSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0CLIPSOURCE000000000000 /* ClipboardSource.swift */; };
@@ -32,7 +31,6 @@
 		B0TEST000000000000000005 /* InPlaceUpdateDetectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000015 /* InPlaceUpdateDetectionTests.swift */; };
 		B0TEST000000000000000006 /* PersistenceStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000016 /* PersistenceStoreTests.swift */; };
 		B0TEST000000000000000002 /* SensitiveContentDetectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000012 /* SensitiveContentDetectorTests.swift */; };
-		B0TEST000000000000000003 /* UpdateServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000013 /* UpdateServiceTests.swift */; };
 		B0TEST000000000000000007 /* GlobalHotkeyShortcutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000017 /* GlobalHotkeyShortcutTests.swift */; };
 		B0TEST000000000000000008 /* RichTextClipTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000018 /* RichTextClipTests.swift */; };
 		B0TEST000000000000000009 /* MergedCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000019 /* MergedCopyTests.swift */; };
@@ -44,6 +42,9 @@
 		B0TEST000000000000000070 /* AppearancePreferenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000071 /* AppearancePreferenceTests.swift */; };
 		897A6E64F0CAE442DA09155A /* PasteboardCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B3652BAB44725D8761697B7 /* PasteboardCaptureTests.swift */; };
 		2A83ED725BAC9840F6A230C8 /* ResetToDefaultsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 791919A744E3E53692042FDD /* ResetToDefaultsTests.swift */; };
+		5A0C1E0000000000000000A3 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 5A0C1E0000000000000000A2 /* Sparkle */; };
+		26CD0D868F450C4F9D5B1B05 /* SoftwareUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15041629364130DFC2B26F3F /* SoftwareUpdater.swift */; };
+		02EF5698DEB93D2EB370C6CB /* SoftwareUpdaterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AFEF96E10D88E390527D98D /* SoftwareUpdaterTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -71,7 +72,6 @@
 		A0LOGGINGFILE00000000000000 /* Logging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Logging.swift; sourceTree = "<group>"; };
 		A0FAVEXPORT00000000000000 /* FavoritesExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesExport.swift; sourceTree = "<group>"; };
 		A0PERMISSIONMGR000000000000 /* PermissionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionManager.swift; sourceTree = "<group>"; };
-		A0UPDATESERVICE00000000000 /* UpdateService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateService.swift; sourceTree = "<group>"; };
 		A0SETTINGSVIEW0000000000 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		508F627859E545F9886D6161 /* ClipboardData.xcdatamodeld */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = ClipboardData.xcdatamodeld; sourceTree = "<group>"; };
 		2515D8D1089F4890B45C263D /* PersistenceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersistenceManager.swift; sourceTree = "<group>"; };
@@ -81,7 +81,6 @@
 		B0TEST000000000000000015 /* InPlaceUpdateDetectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InPlaceUpdateDetectionTests.swift; sourceTree = "<group>"; };
 		B0TEST000000000000000016 /* PersistenceStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersistenceStoreTests.swift; sourceTree = "<group>"; };
 		B0TEST000000000000000012 /* SensitiveContentDetectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensitiveContentDetectorTests.swift; sourceTree = "<group>"; };
-		B0TEST000000000000000013 /* UpdateServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateServiceTests.swift; sourceTree = "<group>"; };
 		B0TEST000000000000000017 /* GlobalHotkeyShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalHotkeyShortcutTests.swift; sourceTree = "<group>"; };
 		B0TEST000000000000000018 /* RichTextClipTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RichTextClipTests.swift; sourceTree = "<group>"; };
 		B0TEST000000000000000019 /* MergedCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MergedCopyTests.swift; sourceTree = "<group>"; };
@@ -97,6 +96,9 @@
 		B0TEST000000000000000071 /* AppearancePreferenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearancePreferenceTests.swift; sourceTree = "<group>"; };
 		1B3652BAB44725D8761697B7 /* PasteboardCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasteboardCaptureTests.swift; sourceTree = "<group>"; };
 		791919A744E3E53692042FDD /* ResetToDefaultsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResetToDefaultsTests.swift; sourceTree = "<group>"; };
+		5A0C1E0000000000000000A4 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		15041629364130DFC2B26F3F /* SoftwareUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoftwareUpdater.swift; sourceTree = "<group>"; };
+		0AFEF96E10D88E390527D98D /* SoftwareUpdaterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoftwareUpdaterTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -104,6 +106,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				5A0C1E0000000000000000A3 /* Sparkle in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -129,6 +132,8 @@
 		A01234567890123456789016 /* MacClipboard */ = {
 			isa = PBXGroup;
 			children = (
+				15041629364130DFC2B26F3F /* SoftwareUpdater.swift */,
+				5A0C1E0000000000000000A4 /* Info.plist */,
 				A01234567890123456789002 /* MacClipboardApp.swift */,
 				A01234567890123456789004 /* ContentView.swift */,
 				A01234567890123456789006 /* ClipboardMonitor.swift */,
@@ -141,7 +146,6 @@
 				A0LOGGINGFILE00000000000000 /* Logging.swift */,
 				A0FAVEXPORT00000000000000 /* FavoritesExport.swift */,
 				A0PERMISSIONMGR000000000000 /* PermissionManager.swift */,
-				A0UPDATESERVICE00000000000 /* UpdateService.swift */,
 				A0IMAGETEXTRECOG000000000 /* ImageTextRecognition.swift */,
 				A0CLIPSOURCE000000000000 /* ClipboardSource.swift */,
 				A0SETTINGSVIEW0000000000 /* SettingsView.swift */,
@@ -165,6 +169,7 @@
 		B0TEST000000000000000040 /* MacClipboardTests */ = {
 			isa = PBXGroup;
 			children = (
+				0AFEF96E10D88E390527D98D /* SoftwareUpdaterTests.swift */,
 				791919A744E3E53692042FDD /* ResetToDefaultsTests.swift */,
 				1B3652BAB44725D8761697B7 /* PasteboardCaptureTests.swift */,
 				B0TEST000000000000000071 /* AppearancePreferenceTests.swift */,
@@ -182,7 +187,6 @@
 				B0TEST000000000000000015 /* InPlaceUpdateDetectionTests.swift */,
 				B0TEST000000000000000016 /* PersistenceStoreTests.swift */,
 				B0TEST000000000000000012 /* SensitiveContentDetectorTests.swift */,
-				B0TEST000000000000000013 /* UpdateServiceTests.swift */,
 			);
 			path = MacClipboardTests;
 			sourceTree = "<group>";
@@ -203,6 +207,9 @@
 			dependencies = (
 			);
 			name = MacClipboard;
+			packageProductDependencies = (
+				5A0C1E0000000000000000A2 /* Sparkle */,
+			);
 			productName = MacClipboard;
 			productReference = A01234567890123456789000 /* MacClipboard.app */;
 			productType = "com.apple.product-type.application";
@@ -253,6 +260,9 @@
 				Base,
 			);
 			mainGroup = A01234567890123456789015;
+			packageReferences = (
+				5A0C1E0000000000000000A1 /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
 			productRefGroup = A01234567890123456789017 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -286,6 +296,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				26CD0D868F450C4F9D5B1B05 /* SoftwareUpdater.swift in Sources */,
 				A01234567890123456789003 /* ContentView.swift in Sources */,
 				A01234567890123456789005 /* ClipboardMonitor.swift in Sources */,
 				A01234567890123456789007 /* MenuBarController.swift in Sources */,
@@ -298,7 +309,6 @@
 				A0LOGGINGFILE00000000000001 /* Logging.swift in Sources */,
 				A0FAVEXPORT00000000000001 /* FavoritesExport.swift in Sources */,
 				A0PERMISSIONMGR000000000001 /* PermissionManager.swift in Sources */,
-				A0UPDATESERVICE00000000001 /* UpdateService.swift in Sources */,
 				A0IMAGETEXTRECOG000000001 /* ImageTextRecognition.swift in Sources */,
 				A0CLIPSOURCE000000000001 /* ClipboardSource.swift in Sources */,
 				A0SETTINGSVIEW0000000001 /* SettingsView.swift in Sources */,
@@ -311,6 +321,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				02EF5698DEB93D2EB370C6CB /* SoftwareUpdaterTests.swift in Sources */,
 				2A83ED725BAC9840F6A230C8 /* ResetToDefaultsTests.swift in Sources */,
 				897A6E64F0CAE442DA09155A /* PasteboardCaptureTests.swift in Sources */,
 				B0TEST000000000000000070 /* AppearancePreferenceTests.swift in Sources */,
@@ -328,7 +339,6 @@
 				B0TEST000000000000000005 /* InPlaceUpdateDetectionTests.swift in Sources */,
 				B0TEST000000000000000006 /* PersistenceStoreTests.swift in Sources */,
 				B0TEST000000000000000002 /* SensitiveContentDetectorTests.swift in Sources */,
-				B0TEST000000000000000003 /* UpdateServiceTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -484,6 +494,7 @@
 				);
 				MARKETING_VERSION = 0.1.30;
 				PRODUCT_BUNDLE_IDENTIFIER = com.macclipboard.app.debug;
+				INFOPLIST_FILE = MacClipboard/Info.plist;
 				PRODUCT_NAME = MacClipboard;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
@@ -512,6 +523,7 @@
 				);
 				MARKETING_VERSION = 0.1.30;
 				PRODUCT_BUNDLE_IDENTIFIER = com.macclipboard.app;
+				INFOPLIST_FILE = MacClipboard/Info.plist;
 				PRODUCT_NAME = MacClipboard;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
@@ -591,6 +603,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		5A0C1E0000000000000000A1 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.10.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		5A0C1E0000000000000000A2 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 5A0C1E0000000000000000A1 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A01234567890123456789022 /* Project object */;
 }

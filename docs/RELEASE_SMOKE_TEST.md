@@ -70,6 +70,9 @@ shipping. Build with `./build.sh --keep-export` so a loose bundle is available t
 
 ## Update and Distribution
 
-- [ ] Use Settings or the context menu to run "Check for Updates" and confirm the alert is understandable.
+- [ ] After publishing, an installed copy of the previous Sparkle release (0.2.0 or later) updates
+      itself within a day with no window, relaunches, and keeps its saved history (with "Clear
+      history when MacClipboard quits" off) and its Accessibility grant.
+- [ ] The published feed verifies (DISTRIBUTION.md, "The appcast").
 - [ ] Confirm README privacy language still matches the app's network behavior.
 - [ ] If shipping Homebrew, install or upgrade via the cask and confirm the app launches from the expected path.

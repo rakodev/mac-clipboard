@@ -203,8 +203,7 @@ Follow-ups are ideas worth revisiting later, but not committed backlog work yet.
 
 - [ ] Tidy small timer and threading leftovers.
   - `PermissionManager` checks Accessibility every 2 s for the life of the app, and its timer holds
-    the manager strongly (PermissionManager.swift:292-295); `UpdateService` writes `currentTask`
-    from URLSession's queue (UpdateService.swift:75-77); the 0.25 s capture timer sets no tolerance
+    the manager strongly (PermissionManager.swift:292-295); the 0.25 s capture timer sets no tolerance
     (ClipboardMonitor.swift:820-823).
   - Why later: no failure has been seen, and the measured idle cost is already small (the polling
     table in `docs/DEVELOPMENT.md`).
