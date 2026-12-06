@@ -412,7 +412,7 @@ final class ClipboardSourceStoreTests: StoreBackedTestCase {
             timestamp: Date(),
             sourceBundleIdentifier: "com.apple.Safari"
         )
-        persistence.saveClipboardItem(item, saveImages: true)
+        persistence.saveClipboardItem(item)
 
         let loaded = persistence.loadClipboardHistory().first { $0.id == item.id }
 

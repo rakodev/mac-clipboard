@@ -789,7 +789,8 @@ Clipboard history persisted to `~/Library/Application Support/MacClipboard` usin
 
 * Regular items: Subject to retention settings (default 60 days)
 * Favorites: Kept indefinitely
-* Images: Optionally stored to disk for faster loading
+* Images: stored too, unless "Save images to disk" is off; then a new image lives in memory only,
+  the newest 15, until the app quits, and is never unloaded, since nothing could load it back
 
 ### Privacy and Network Boundaries
 

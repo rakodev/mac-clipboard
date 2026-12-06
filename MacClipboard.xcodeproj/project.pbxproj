@@ -42,6 +42,8 @@
 		B0TEST000000000000000066 /* ColorSwatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000067 /* ColorSwatchTests.swift */; };
 		B0TEST000000000000000068 /* ImageTextRecognitionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000069 /* ImageTextRecognitionTests.swift */; };
 		B0TEST000000000000000070 /* AppearancePreferenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0TEST000000000000000071 /* AppearancePreferenceTests.swift */; };
+		897A6E64F0CAE442DA09155A /* PasteboardCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B3652BAB44725D8761697B7 /* PasteboardCaptureTests.swift */; };
+		2A83ED725BAC9840F6A230C8 /* ResetToDefaultsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 791919A744E3E53692042FDD /* ResetToDefaultsTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -93,6 +95,8 @@
 		A0CLIPSOURCE000000000000 /* ClipboardSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardSource.swift; sourceTree = "<group>"; };
 		B0TEST000000000000000073 /* ClipboardSourceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardSourceTests.swift; sourceTree = "<group>"; };
 		B0TEST000000000000000071 /* AppearancePreferenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearancePreferenceTests.swift; sourceTree = "<group>"; };
+		1B3652BAB44725D8761697B7 /* PasteboardCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasteboardCaptureTests.swift; sourceTree = "<group>"; };
+		791919A744E3E53692042FDD /* ResetToDefaultsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResetToDefaultsTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -161,6 +165,8 @@
 		B0TEST000000000000000040 /* MacClipboardTests */ = {
 			isa = PBXGroup;
 			children = (
+				791919A744E3E53692042FDD /* ResetToDefaultsTests.swift */,
+				1B3652BAB44725D8761697B7 /* PasteboardCaptureTests.swift */,
 				B0TEST000000000000000071 /* AppearancePreferenceTests.swift */,
 				B0TEST000000000000000011 /* ClipboardHistoryMergerTests.swift */,
 				B0TEST000000000000000014 /* FavoritesExportTests.swift */,
@@ -305,6 +311,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				2A83ED725BAC9840F6A230C8 /* ResetToDefaultsTests.swift in Sources */,
+				897A6E64F0CAE442DA09155A /* PasteboardCaptureTests.swift in Sources */,
 				B0TEST000000000000000070 /* AppearancePreferenceTests.swift in Sources */,
 				B0TEST000000000000000001 /* ClipboardHistoryMergerTests.swift in Sources */,
 				B0TEST000000000000000004 /* FavoritesExportTests.swift in Sources */,

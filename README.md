@@ -228,7 +228,8 @@ Access settings via the gear icon or right-click menu.
   work, then deletes it when you quit, including a quit from a logout or an update. Favorites are
   kept. A force quit or a power cut leaves the history on disk, because nothing gets to run at that
   point.
-* **Save images to disk**: Store images for faster loading (default: on)
+* **Save images to disk** (default: on): with it off, new images are kept in memory only, the
+  newest 15, until MacClipboard quits. Images saved earlier stay saved.
 * **Storage limit**: 10MB - 10GB (default: 1GB)
 * **Keep items for**: 1 - 365 days (default: 60 days)
 * **Favorites**: Kept indefinitely, regardless of retention settings

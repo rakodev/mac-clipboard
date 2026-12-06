@@ -37,6 +37,31 @@ class PersistenceManager: ObservableObject {
     
     let storeLocation: StoreLocation
 
+    var persistentContainer: NSPersistentContainer { stack.container }
+    private var backgroundContext: NSManagedObjectContext { stack.context }
+
+    /// Built on first use, under a lock. First use comes from two queues at once (the history load
+    /// and the one-time image compaction), and a plain lazy var could build two stacks over one
+    /// SQLite file. Building it in `init` instead would open the store on the main thread at launch.
+    /// Nothing built here may wait on the main thread, which can be waiting on this lock: so no
+    /// `viewContext`, which nothing uses anyway.
+    private let stackLock = NSLock()
+    private var builtStack: (container: NSPersistentContainer, context: NSManagedObjectContext)?
+
+    private var stack: (container: NSPersistentContainer, context: NSManagedObjectContext) {
+        stackLock.lock()
+        defer { stackLock.unlock() }
+        if let builtStack { return builtStack }
+
+        let container = NSPersistentContainer(name: "ClipboardData")
+        configure(container: container)
+        let context = container.newBackgroundContext()
+        context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+        context.automaticallyMergesChangesFromParent = true
+        builtStack = (container, context)
+        return (container, context)
+    }
+
     init(storeLocation: StoreLocation) {
         self.storeLocation = storeLocation
     }
@@ -100,19 +125,6 @@ class PersistenceManager: ObservableObject {
 
     // MARK: - Core Data Stack
 
-    lazy var persistentContainer: NSPersistentContainer = {
-        let container = NSPersistentContainer(name: "ClipboardData")
-        configure(container: container)
-        return container
-    }()
-
-    private lazy var backgroundContext: NSManagedObjectContext = {
-        let context = persistentContainer.newBackgroundContext()
-        context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-        context.automaticallyMergesChangesFromParent = true
-        return context
-    }()
-
     private func configure(container: NSPersistentContainer) {
         // Point a dev build at its own folder, and a named store at the directory it asked for.
         // See storeDirectoryURL.
@@ -147,8 +159,6 @@ class PersistenceManager: ObservableObject {
                 self.loadTemporaryStore(into: container)
             }
         }
-        
-        container.viewContext.automaticallyMergesChangesFromParent = true
     }
 
     private func loadTemporaryStore(into container: NSPersistentContainer) {
@@ -208,12 +218,16 @@ class PersistenceManager: ObservableObject {
     /// calls `refreshAllObjects()` between batches, so the snapshot behind a row handed to the UI
     /// is dropped while the UI is still reading it. Convert to `ClipboardItem` (a struct), or
     /// return the bytes, inside the block.
+    ///
+    /// A failure rolls back what `work` left unsaved, so a later save cannot quietly commit it.
     private func performOnContext<T>(_ work: () throws -> T) throws -> T {
+        let context = backgroundContext
         var result: Result<T, Error>!
-        backgroundContext.performAndWait {
+        context.performAndWait {
             do {
                 result = .success(try work())
             } catch {
+                context.rollback()
                 result = .failure(error)
             }
         }
@@ -237,7 +251,18 @@ class PersistenceManager: ObservableObject {
     
     // MARK: - Clipboard Item Persistence
     
-    func saveClipboardItem(_ item: ClipboardItem, saveImages: Bool = false) {
+    /// Whether to write an image at all is the caller's decision ("Save images to disk"); this
+    /// refuses only an image with no bytes, whose row could never load or paste.
+    func saveClipboardItem(_ item: ClipboardItem) {
+        var imageData: Data?
+        if item.type == .image {
+            guard let data = (item.content as? NSImage)?.clipboardStorageData else {
+                Logging.info("💾 Not saving image item \(item.id): it has no bytes to store")
+                return
+            }
+            imageData = data
+        }
+
         do {
             try performOnContext {
                 let persistedItem = PersistedClipboardItem(context: backgroundContext)
@@ -268,17 +293,14 @@ class PersistenceManager: ObservableObject {
                         persistedItem.textContent = text
                     }
                     // Deliberately not external binary storage, unlike `imageData`: both flavours
-                    // are capped at 1 MB by `ClipboardRichText`, and an external file is what
-                    // leaves the orphans described in `docs/BACKLOG.md`.
+                    // are capped at 1 MB by `ClipboardRichText`.
                     persistedItem.rtfData = item.rtfData
                     persistedItem.htmlData = item.htmlData
 
                 case .image:
                     // Preserve text representation for mixed clipboard payloads (image + text)
                     persistedItem.textContent = item.associatedText
-                    if saveImages, let image = item.content as? NSImage {
-                        persistedItem.imageData = image.clipboardStorageData
-                    }
+                    persistedItem.imageData = imageData
 
                 case .file:
                     if let urls = item.content as? [URL] {
@@ -299,12 +321,20 @@ class PersistenceManager: ObservableObject {
     /// Number of recent images to load into memory at startup (older images are lazy-loaded)
     private let maxPreloadedImages = 15
 
+    /// Leaves out the image rows builds before 0.2.0 wrote without their bytes while "Save images
+    /// to disk" was off: they could only load as an image that never arrives.
+    private static let hasStoredContent = NSPredicate(
+        format: "contentType != %d OR imageData != nil", ClipboardContentType.image.rawValue
+    )
+
     func loadClipboardHistory(limit: Int = 1000) -> [ClipboardItem] {
         do {
             let (clipboardItems, imageCount): ([ClipboardItem], Int) = try performOnContext {
                 let favoritesRequest: NSFetchRequest<PersistedClipboardItem> = PersistedClipboardItem.fetchRequest()
                 favoritesRequest.sortDescriptors = [NSSortDescriptor(keyPath: \PersistedClipboardItem.createdAt, ascending: false)]
-                favoritesRequest.predicate = NSPredicate(format: "isFavorite == YES")
+                favoritesRequest.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                    NSPredicate(format: "isFavorite == YES"), Self.hasStoredContent
+                ])
 
                 let favoriteItems = try backgroundContext.fetch(favoritesRequest)
 
@@ -313,7 +343,9 @@ class PersistenceManager: ObservableObject {
                 if nonFavoriteLimit > 0 {
                     let nonFavoritesRequest: NSFetchRequest<PersistedClipboardItem> = PersistedClipboardItem.fetchRequest()
                     nonFavoritesRequest.sortDescriptors = [NSSortDescriptor(keyPath: \PersistedClipboardItem.createdAt, ascending: false)]
-                    nonFavoritesRequest.predicate = NSPredicate(format: "isFavorite == NO")
+                    nonFavoritesRequest.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                        NSPredicate(format: "isFavorite == NO"), Self.hasStoredContent
+                    ])
                     nonFavoritesRequest.fetchLimit = nonFavoriteLimit
                     nonFavoriteItems = try backgroundContext.fetch(nonFavoritesRequest)
                 }
@@ -472,28 +504,23 @@ class PersistenceManager: ObservableObject {
 
     // MARK: - Favorites
 
-    func toggleFavorite(itemId: UUID) -> Bool {
+    /// Sets rather than toggles, so the stored star matches the one on screen whatever order two
+    /// updates of the same row arrive in.
+    func setFavorite(_ isFavorite: Bool, itemId: UUID) {
         do {
-            return try performOnContext {
+            try performOnContext {
                 let request: NSFetchRequest<PersistedClipboardItem> = PersistedClipboardItem.fetchRequest()
                 request.predicate = NSPredicate(format: "id == %@", itemId as CVarArg)
 
-                let items = try backgroundContext.fetch(request)
-                if let item = items.first {
-                    item.isFavorite = !item.isFavorite
-                    item.updatedAt = Date()
-                    if backgroundContext.hasChanges {
-                        try backgroundContext.save()
-                    }
-                    Logging.debug("Toggled favorite for item \(itemId): \(item.isFavorite)")
-                    return item.isFavorite
-                }
-                return false
+                guard let item = try backgroundContext.fetch(request).first, item.isFavorite != isFavorite else { return }
+                item.isFavorite = isFavorite
+                item.updatedAt = Date()
+                try backgroundContext.save()
+                Logging.debug("Set favorite for item \(itemId): \(isFavorite)")
             }
         } catch {
-            Logging.info("Toggle favorite error: \(error.localizedDescription)")
+            Logging.info("Set favorite error: \(error.localizedDescription)")
         }
-        return false
     }
 
     /// A favorite read straight out of the store, carrying the raw stored bytes rather than an
@@ -676,24 +703,24 @@ class PersistenceManager: ObservableObject {
     }
 
     /// Evicts the oldest non-favorite images until the store fits inside `byteLimit`, returning
-    /// how many were removed.
+    /// the ids removed.
     ///
     /// Images are the only thing worth evicting under pressure. On a measured history, 1683 text
     /// clips came to 717 KB while 176 images came to 1.2 GB, so deleting text to make room would
     /// throw away the useful history to protect the expensive one. Favorites are never evicted.
     @discardableResult
-    func evictImagesUntilWithin(byteLimit: Int64, batchSize: Int = 20) -> Int {
-        var evicted = 0
+    func evictImagesUntilWithin(byteLimit: Int64, batchSize: Int = 20) -> Set<UUID> {
+        var evicted: Set<UUID> = []
         // The store cannot shrink below its non-image content, so stop rather than spin if
         // evicting every image still is not enough.
         while getStorageSize() > byteLimit {
-            let removed = (try? deleteBatchOfNonFavorites(matching: Self.imagesOnly, limit: batchSize)) ?? 0
-            guard removed > 0 else { break }
-            evicted += removed
+            guard let batch = try? deleteBatchOfNonFavorites(matching: Self.imagesOnly, limit: batchSize),
+                  batch.count > 0 else { break }
+            evicted.formUnion(batch.ids)
         }
 
-        if evicted > 0 {
-            Logging.debug("💾 Evicted \(evicted) images to stay within the storage limit")
+        if !evicted.isEmpty {
+            Logging.debug("💾 Evicted \(evicted.count) images to stay within the storage limit")
         }
         return evicted
     }
@@ -777,15 +804,15 @@ class PersistenceManager: ObservableObject {
     }
 
     /// Deletes one batch of the non-favorites matching `predicate`, oldest first. Returns how many
-    /// rows went, so a caller can keep going until it returns zero.
+    /// rows went, so a caller can keep going until it returns zero, and their ids, so memory can
+    /// drop the same rows.
     ///
     /// Deliberately object deletion rather than `NSBatchDeleteRequest`. A batch delete runs
     /// straight against the store, so Core Data is never told to remove the external files behind
     /// `imageData`, and those files are the entire storage cost. A real store was found still
     /// holding orphaned image files from rows deleted months earlier, which meant deleting images
     /// to reclaim space could reclaim nothing at all.
-    @discardableResult
-    private func deleteBatchOfNonFavorites(matching predicate: NSPredicate?, limit: Int) throws -> Int {
+    private func deleteBatchOfNonFavorites(matching predicate: NSPredicate?, limit: Int) throws -> (count: Int, ids: Set<UUID>) {
         try performOnContext {
             let request: NSFetchRequest<PersistedClipboardItem> = PersistedClipboardItem.fetchRequest()
             request.predicate = predicate.map {
@@ -797,46 +824,51 @@ class PersistenceManager: ObservableObject {
             request.fetchLimit = limit
 
             let items = try backgroundContext.fetch(request)
-            guard !items.isEmpty else { return 0 }
+            guard !items.isEmpty else { return (0, []) }
 
+            let ids = Set(items.compactMap(\.id))
             items.forEach(backgroundContext.delete)
             try backgroundContext.save()
             backgroundContext.refreshAllObjects()
-            return items.count
+            return (items.count, ids)
         }
     }
 
-    /// Deletes every non-favorite matching `predicate`, in batches. Returns the number removed.
+    /// Deletes every non-favorite matching `predicate`, in batches. Returns the ids removed, those
+    /// of the batches before a failing one included: they are gone from disk either way.
     @discardableResult
-    private func bulkDeleteNonFavorites(matching predicate: NSPredicate?, batchSize: Int = 100) throws -> Int {
-        var deleted = 0
+    private func bulkDeleteNonFavorites(matching predicate: NSPredicate?, batchSize: Int = 100) -> Set<UUID> {
+        var deleted: Set<UUID> = []
 
-        while true {
-            let removed = try deleteBatchOfNonFavorites(matching: predicate, limit: batchSize)
-            guard removed > 0 else { break }
-            deleted += removed
+        do {
+            while true {
+                let batch = try deleteBatchOfNonFavorites(matching: predicate, limit: batchSize)
+                guard batch.count > 0 else { break }
+                deleted.formUnion(batch.ids)
+            }
+        } catch {
+            Logging.info("💾 Delete error after \(deleted.count) items: \(error.localizedDescription)")
         }
 
         return deleted
     }
 
-    func cleanupOldItems(olderThan days: Int, scope: CleanupScope = .everything) {
+    /// Returns the ids removed, so memory can drop the same rows.
+    @discardableResult
+    func cleanupOldItems(olderThan days: Int, scope: CleanupScope = .everything) -> Set<UUID> {
         let cutoffDate = Calendar.current.date(byAdding: .day, value: -days, to: Date()) ?? Date()
         var predicates = [NSPredicate(format: "createdAt < %@", cutoffDate as NSDate)]
         if let scoped = scope.predicate {
             predicates.append(scoped)
         }
 
-        do {
-            let deletedCount = try bulkDeleteNonFavorites(
-                matching: NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
-            )
-            if deletedCount > 0 {
-                Logging.debug("💾 Cleaned up \(deletedCount) items older than \(days) days (\(scope))")
-            }
-        } catch {
-            Logging.info("💾 Cleanup error: \(error.localizedDescription)")
+        let deleted = bulkDeleteNonFavorites(
+            matching: NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
+        )
+        if !deleted.isEmpty {
+            Logging.debug("💾 Cleaned up \(deleted.count) items older than \(days) days (\(scope))")
         }
+        return deleted
     }
 
     /// What is on disk right now, in the terms a clear is about to change.
@@ -878,25 +910,26 @@ class PersistenceManager: ObservableObject {
     /// Clears the history, keeping favorites. Starred items are the ones the user asked to hold
     /// on to, so Clear History leaves them: unstar or delete an item to remove it for good.
     func clearAllData() {
-        do {
-            let deletedCount = try bulkDeleteNonFavorites(matching: nil)
-            Logging.debug("💾 Cleared \(deletedCount) items, kept favorites")
-        } catch {
-            Logging.info("💾 Clear all error: \(error.localizedDescription)")
-        }
+        let deleted = bulkDeleteNonFavorites(matching: nil)
+        Logging.debug("💾 Cleared \(deleted.count) items, kept favorites")
     }
 
+    /// Deletes exactly these rows, favorites included. Object deletion, for the reason
+    /// `deleteBatchOfNonFavorites` gives: a batch delete left every deleted screenshot on disk.
     func deleteItems(withIds ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
         do {
             try performOnContext {
-                let request: NSFetchRequest<NSFetchRequestResult> = PersistedClipboardItem.fetchRequest()
+                let request: NSFetchRequest<PersistedClipboardItem> = PersistedClipboardItem.fetchRequest()
                 request.predicate = NSPredicate(format: "id IN %@", ids as CVarArg)
-                let deleteRequest = NSBatchDeleteRequest(fetchRequest: request)
 
-                let result = try backgroundContext.execute(deleteRequest) as? NSBatchDeleteResult
-                let deletedCount = result?.result as? Int ?? 0
+                let items = try backgroundContext.fetch(request)
+                guard !items.isEmpty else { return }
+
+                items.forEach(backgroundContext.delete)
+                try backgroundContext.save()
                 backgroundContext.refreshAllObjects()
-                Logging.debug("💾 Deleted \(deletedCount) items from persistent storage")
+                Logging.debug("💾 Deleted \(items.count) items from persistent storage")
             }
         } catch {
             Logging.info("💾 Delete items error: \(error.localizedDescription)")

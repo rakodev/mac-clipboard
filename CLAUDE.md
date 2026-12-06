@@ -39,22 +39,18 @@ make clean            # Clean build artifacts
 ./build.sh release    # Full release: build, sign, notarize, create DMG/ZIP
 
 # Housekeeping
-./scripts/clean-dev-artifacts.sh          # Report stray copies of the app on this machine
-./scripts/clean-dev-artifacts.sh --fix    # Remove them
+./scripts/clean-dev-artifacts.sh          # Report stray copies of the app
+./scripts/clean-dev-artifacts.sh --fix    # Owner only (trashes apps)
 ```
 
-### Finish Every Change With `./run.sh`
+### Check a Change in the Dev Copy With `./run.sh`, Then Quit It
 
-`xcodebuild build` and `xcodebuild test` prove the code compiles and the logic holds, and they
-change nothing about the app anyone is actually using: the product goes into DerivedData, while the
-dev copy in `~/Applications/MacClipboard-Dev.app` keeps running whatever binary was last installed
-there. So a feature can be finished, built and tested, and still be invisible in the popover the
-person reviewing it has open, which reads as the work not having been done.
-
-`./run.sh` is what closes that gap. It quits the running dev copy, builds, re-signs with the
-persistent dev certificate, installs, and relaunches. Run it after implementing anything, before
-reporting the work as done, and say that the running dev build now carries the change. Only the dev
-copy is touched: an installed release build has its own bundle id and keeps running.
+`xcodebuild build` and `xcodebuild test` put the product in DerivedData and change nothing that is
+running. `./run.sh` quits the running dev copy, builds, re-signs with the persistent dev
+certificate, installs it as `~/Applications/MacClipboard-Dev.app` and relaunches it, so the dev copy
+runs the change. Only the dev copy is touched: an installed release build has its own bundle id and
+keeps running. Once checked, quit the dev copy by its PID (umbrella `CLAUDE.md`, "macOS Apps"): the
+owner uses only the installed release.
 
 ## Project Structure
 
@@ -344,8 +340,9 @@ rule, the row shows the app's icon and the preview its name. Five things it depe
   every keystroke; `NSWorkspace.didLaunchApplicationNotification` clears it so an app installed while
   MacClipboard runs stops reading as its own identifier.
 - **A row either names its source or says nothing.** nil for every clip captured before the attribute
-  existed, for a process with no bundle identifier, and for an item the user made themselves (an
-  edit, a merge, a split), which were copied out of nothing. Never an "Unknown app".
+  existed, for a process with no bundle identifier, for an item the user made themselves (an edit, a
+  merge, a split), and for the launch read, which also leaves a clip equal to the newest row alone.
+  Never an "Unknown app".
 - **It is not inherited on a re-copy**, exactly like the text flavours: the source is a property of
   the copy, not a decision the user made about the clip, so `ClipboardHistoryMerger`'s "already at
   position 0, nothing to write" short-circuit compares it too. `copyToClipboard` adopts the
@@ -441,10 +438,9 @@ any change here has to keep:
   shape, means that flavour is dropped, not the clip, and oversized HTML does not take the RTF with
   it.
 
-Both are inline rather than external binary storage: they are capped, and external files are what
-leave the orphans in `docs/BACKLOG.md`. The preview and the editor stay plain text (see above), so
-an edit saves a plain-text item, and `FavoritesExport` writes plain text only. Design notes,
-including why RTFD is not a third flavour, are in `docs/DEVELOPMENT.md`.
+Both are inline rather than external binary storage, because they are capped. The preview and the
+editor stay plain text (see above), so an edit saves a plain-text item, and `FavoritesExport` writes
+plain text only. Design notes, including why RTFD is not a third flavour, are in `docs/DEVELOPMENT.md`.
 
 ## Managed Objects Never Leave Their Context
 
@@ -504,9 +500,10 @@ per pass, which could never reach the limit and so silently kept history at half
 asked for. `getStorageSize()` stats the store directory: do not go back to summing `imageData`
 lengths, which faults every external image file into memory once an hour.
 
-Bulk deletes use batched object deletion, not `NSBatchDeleteRequest`. A batch delete runs directly
-against the store, so Core Data never removes the external file behind `imageData`, and those files
-are the whole cost. See `docs/BACKLOG.md` for the orphans left by the old behaviour.
+Every delete, bulk or by id, deletes objects, never an `NSBatchDeleteRequest`: a batch delete runs
+against the store, so Core Data never removes the external file behind `imageData`. The delete paths
+return the ids they removed, and `performMaintenance` drops those rows from memory too. With "Save
+images to disk" off a new image is never written and lives in memory, never unloaded.
 
 ## Favorites Are Permanent
 
@@ -568,10 +565,9 @@ afterwards".
 
 Four things hold it together:
 
-- **The quit clear is synchronous.** `ClipboardMonitor.clearHistoryOnQuitIfRequested` calls
-  `clearAllData()` on the caller's thread, not `clearHistory()`, which hops to a utility queue.
-  The process is exiting, so a dispatched delete would be abandoned halfway and the preference
-  would quietly do nothing. `performOnContext` is `performAndWait`, so the rows and the external
+- **The quit clear is synchronous.** `ClipboardMonitor.clearHistoryOnQuitIfRequested` waits for
+  the store writes already queued, then calls `clearAllData()` on the caller's thread, not
+  `clearHistory()`, which is queued: the exit would abandon a dispatched delete halfway. `performOnContext` is `performAndWait`, so the rows and the external
   image files are gone before it returns. `AppDelegate.applicationWillTerminate` is the only
   caller, via `MenuBarController`, and it runs *before* `cleanup()`; SIGTERM reaches it because
   `installTerminationSignalHandler` turns that into `NSApp.terminate`. Never move this into
@@ -650,10 +646,6 @@ Three things it depends on:
   (`capturePausedBanner`) carries a Resume button, and with no history at all the empty state says
   "Capture is paused" instead of telling the user to copy something, which would do nothing.
 
-`resetToDefaults()` deliberately leaves `capturePaused` alone, for the same reason it leaves
-`excludedBundleIdentifiers` alone: Reset is not where anyone looks to start recording again, and
-resuming is one click on an icon that is showing the pause the whole time.
-
 ## The Global Hotkey Is Stored, Not Hardcoded
 
 `Cmd+Shift+V` is only the default. `GlobalHotkeyShortcut` (`GlobalHotkey.swift`) holds the pair
@@ -731,15 +723,9 @@ Settings stored in UserDefaults via `UserPreferencesManager`:
   check's own state. The version is cached so the badge is right at launch; the skip hides one
   version and nothing newer
 
-`resetToDefaults()` covers every preference except `excludedBundleIdentifiers`, `capturePaused` and
-`clearHistoryOnQuit`. It clears `skippedUpdateVersion` (all that does is bring a banner back, in
-front of the user, with Skip still on it) and leaves `lastUpdateCheckDate` and
-`lastSeenLatestVersion` alone, because those are a cache of what the server said, not preferences. Emptying that list starts recording clips from whatever the user excluded with
-nothing on screen to show it changed, and the entries are removable individually in front of them;
-resuming capture from Reset is the same trap, and the pause is one click away from being lifted
-deliberately; and turning the quit clear off would leave a history the user expected to be gone
-sitting on disk after the next quit. Every preference Reset *does* touch has the safe direction as
-its default.
+`resetToDefaults()` restores only how the app looks and is driven: the hotkey, shortcuts, previews
+and appearance. What is recorded, kept and sent, and launch at login, stay as the user set them.
+`ResetToDefaultsTests` pins both lists.
 
 ## Filter Tabs
 
@@ -957,10 +943,11 @@ When modifying the editor:
 ## Code Conventions
 
 - Use `@Published` properties in ObservableObject for reactive updates
-- Background work: `DispatchQueue.global(qos: .utility)`
+- Background work: `DispatchQueue.global(qos: .utility)`; `ClipboardMonitor`'s store writes use
+  its serial `persistenceQueue`
 - UI updates: `DispatchQueue.main.async`
 - Use `MARK:` comments to organize code sections
-- Logging: Use `Logger.log()` from Logging.swift (silent in Release builds)
+- Logging: `Logging.debug` (Debug builds, stdout only) or `Logging.info` (unified log, no content)
 - **Colors**: Always use semantic colors for automatic dark/light mode support:
   - `Color(NSColor.windowBackgroundColor)` for window backgrounds
   - `Color(NSColor.controlBackgroundColor)` for control backgrounds

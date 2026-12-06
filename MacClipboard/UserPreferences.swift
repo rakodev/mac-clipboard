@@ -21,6 +21,7 @@ class UserPreferencesManager: ObservableObject {
         static let persistenceDays = "persistenceDays"
         static let imagePersistenceDays = "imagePersistenceDays"
         static let imageStorageCompacted = "imageStorageCompacted"
+        static let lastAdoptedPasteboardChangeCount = "lastAdoptedPasteboardChangeCount"
         static let shortcutsEnabled = "shortcutsEnabled"
         static let autoDetectSensitiveData = "autoDetectSensitiveData"
         static let autoHidePasswordLikeStrings = "autoHidePasswordLikeStrings"
@@ -220,6 +221,14 @@ class UserPreferencesManager: ObservableObject {
         set { defaults.set(newValue, forKey: Keys.imageStorageCompacted) }
     }
 
+    /// The last pasteboard change count capture adopted, so the launch read can tell a clip the last
+    /// session already captured or skipped from one copied while the app was not running. Not user
+    /// facing, and not content: the count is a number of writes.
+    var lastAdoptedPasteboardChangeCount: Int? {
+        get { defaults.object(forKey: Keys.lastAdoptedPasteboardChangeCount) as? Int }
+        set { defaults.set(newValue, forKey: Keys.lastAdoptedPasteboardChangeCount) }
+    }
+
     // Whether keyboard shortcuts are enabled
     @Published var shortcutsEnabled: Bool {
         didSet {
@@ -389,47 +398,19 @@ class UserPreferencesManager: ObservableObject {
         self.automaticUpdateChecksEnabled = defaults.object(forKey: Keys.automaticUpdateChecksEnabled) as? Bool ?? true
     }
     
+    /// Restores how the app looks and is driven: the hotkey, shortcuts, previews and appearance.
+    /// What it records, hides, keeps and sends, and whether it starts at login, stay as the user set
+    /// them: their defaults are the less private direction, and Reset says nothing about what it
+    /// changed, so one click would otherwise record password-manager clips again, or keep for 60
+    /// days a history meant to last one.
     func resetToDefaults() {
-        maxClipboardItems = Self.defaultClipboardItems
         hotKeyEnabled = true
-        // Reset, unlike the three exemptions below, because a shortcut nobody can remember is
-        // exactly what this button is for. The default is named on the button next to the
-        // recorder as well, so this is the second way back to it rather than the only one.
         globalHotkey = .defaultForCurrentBuild
         showImagePreviews = true
-        // Reset, because following the system is the safe direction and the change is visible the
-        // moment it happens: unlike the three exemptions below, nothing is lost and nobody has to be
-        // told what just changed.
         appearance = .default
-        autoStartEnabled = true
-        persistenceEnabled = true
-        saveImages = true
-        maxStorageSize = Self.defaultStorageSize
-        persistenceDays = Self.defaultPersistenceDays
-        imagePersistenceDays = Self.defaultImagePersistenceDays
         shortcutsEnabled = true
-        autoDetectSensitiveData = false
-        autoHidePasswordLikeStrings = false
-        skipConcealedClips = false
-        automaticUpdateChecksEnabled = true
-        // Unlike the three exemptions below, forgetting a skipped version is safe to reset: all it
-        // does is bring a banner back, in front of the user, with Skip still on it. The cached
-        // `lastSeenLatestVersion` and `lastUpdateCheckDate` are left alone because they are a cache
-        // of what the server said, not a preference, and clearing them would only cost a request.
+        // Only brings a banner back, in front of the user, with Skip still on it.
         skippedUpdateVersion = nil
-        // `excludedBundleIdentifiers` is deliberately left alone. Every other preference here is
-        // recoverable by setting it again, but emptying this list starts recording clips from a
-        // bank, a terminal or a customer's admin tool with nothing to show that it changed, and a
-        // user who wanted the list gone can remove the entries in front of them.
-        //
-        // `capturePaused` is left alone for the same reason: someone who paused before a screen
-        // share and then opened Settings would otherwise be recording again, and Reset is not
-        // where anyone looks for that. Resuming is one click on the menu bar icon, which is
-        // showing the paused clipboard the whole time.
-        //
-        // `clearHistoryOnQuit` is the third: turning it off here would leave a history the user
-        // expected to be gone sitting on disk after the next quit, with nothing on screen saying
-        // so. Every preference this method does reset is one whose default is the safe direction.
     }
 }
 

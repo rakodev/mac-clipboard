@@ -643,7 +643,10 @@ struct ContentView: View {
                             isNoteFocused: $isNoteFocused,
                             showImageModal: $showImageModal,
                             onCopy: {
-                                clipboardMonitor.copyToClipboard(selectedItem)
+                                guard clipboardMonitor.copyToClipboard(selectedItem) else {
+                                    showActionStatus(.nothingToPaste)
+                                    return
+                                }
                                 menuBarController.hidePopoverAndActivatePreviousApp()
                             },
                             onCopyPlain: {
@@ -1856,8 +1859,11 @@ struct ContentView: View {
     }
 
     private func pasteItem(_ item: ClipboardItem, asPlainText: Bool = false) {
-        // Copy item to clipboard
-        clipboardMonitor.copyToClipboard(item, asPlainText: asPlainText)
+        // After a false the pasteboard does not hold this item, so ⌘V would paste something else.
+        guard clipboardMonitor.copyToClipboard(item, asPlainText: asPlainText) else {
+            showActionStatus(.nothingToPaste)
+            return
+        }
 
         // Hide popover & activate previous app
         menuBarController.hidePopoverAndActivatePreviousApp()
@@ -2767,6 +2773,9 @@ enum ClipboardActionStatus: Equatable {
     /// here rather than in an alert because it *is* a clipboard action: the row is about to appear
     /// at the top of the history like any other copy.
     case copiedUpgradeCommand
+    /// `copyToClipboard` returned false: the item had nothing left to write, or the pasteboard refused
+    /// it. Only the first leaves the clipboard as it was, so the message promises neither.
+    case nothingToPaste
 
     var icon: String {
         switch self {
@@ -2786,6 +2795,8 @@ enum ClipboardActionStatus: Equatable {
             return "exclamationmark.triangle"
         case .copiedUpgradeCommand:
             return "terminal"
+        case .nothingToPaste:
+            return "exclamationmark.triangle"
         }
     }
 
@@ -2820,6 +2831,8 @@ enum ClipboardActionStatus: Equatable {
             return "That image could not be read. Nothing was added."
         case .copiedUpgradeCommand:
             return "Copied. Paste it into Terminal to upgrade."
+        case .nothingToPaste:
+            return "That item could not be copied, so nothing was pasted."
         }
     }
 }

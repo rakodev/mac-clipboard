@@ -309,9 +309,8 @@ enum ClipboardRichText {
     ///
     /// The same bound the plain text gets, and for the same reason: a clip is held in memory for
     /// the length of the session. It applies per flavour, so oversized HTML does not cost a clip
-    /// the RTF that came with it. Unlike an image, neither is stored as an external binary, so they
-    /// cannot leave the orphans that priority task 3 is about, and they are not reachable by the
-    /// image eviction that storage pressure runs.
+    /// the RTF that came with it. Unlike an image, neither is stored as an external binary, and
+    /// they are not reachable by the image eviction that storage pressure runs.
     static let maxBytes = 1 * 1024 * 1024
 
     /// The RTF worth storing for a clip, or nil.
@@ -751,22 +750,35 @@ class ClipboardMonitor: ObservableObject {
     /// Injected so a test can exercise `recognizeText` without Vision and without a fixture image
     /// that happens to contain legible text.
     private let textRecognizer: ImageTextRecognizing
+    /// `.general` everywhere but a test, which passes a privately named pasteboard: the general one
+    /// is the developer's own clipboard.
+    private let pasteboard: NSPasteboard
+    /// Serial, so writes reach the store in the order they were made: a star and the unstar after it
+    /// must not land the other way round.
+    private let persistenceQueue = DispatchQueue(label: "com.macclipboard.persistence", qos: .utility)
     private var maintenanceTimer: Timer?
     private var pendingChangeCount: Int?
     /// The frontmost app read when the change was first noticed, held for the retry. Re-reading it
     /// when the retry finally succeeds would name whichever app the user has switched to since.
     private var pendingSourceBundleIdentifier: String?
+    private var pendingIsLaunchRead = false
     private var pendingCaptureAttempts: Int = 0
     private var pendingCaptureRetryScheduled = false
     private let maxPendingCaptureAttempts = 20
     private let pendingCaptureRetryDelay: TimeInterval = 0.25
-    
+    /// Images whose bytes exist only in memory, because saving, or saving images, was off when they
+    /// were captured. Nothing could load one back, so `unloadOldImages` never unloads one. Main
+    /// thread only.
+    private var memoryOnlyImageIDs: Set<UUID> = []
+
     init(userPreferences: UserPreferencesManager = UserPreferencesManager.shared,
          persistenceManager: PersistenceManager = PersistenceManager.shared,
-         textRecognizer: ImageTextRecognizing = VisionImageTextRecognizer()) {
+         textRecognizer: ImageTextRecognizing = VisionImageTextRecognizer(),
+         pasteboard: NSPasteboard = .general) {
         self.userPreferences = userPreferences
         self.persistenceManager = persistenceManager
         self.textRecognizer = textRecognizer
+        self.pasteboard = pasteboard
         self.isCapturePaused = userPreferences.capturePaused
 
         // Load persisted history first. A pause survives a relaunch, so a paused app comes back
@@ -885,37 +897,70 @@ class ClipboardMonitor: ObservableObject {
     
     /// Saves `item`, then removes any rows it replaces. Both run on the same queue, in that
     /// order, so there is no moment where neither the old row nor the new one is on disk.
-    private func saveItemToPersistence(_ item: ClipboardItem, superseding supersededIDs: Set<UUID> = []) {
+    ///
+    /// With "Save images to disk" off a new image is kept in memory only. One that replaces an image
+    /// already on disk, or restores one, is still written: dropping the stored row for one that is
+    /// never saved would lose a favorite at the next quit.
+    private func saveItemToPersistence(
+        _ item: ClipboardItem, superseding supersededIDs: Set<UUID> = [], restoringStoredRow: Bool = false
+    ) {
+        let replacesStoredRow = restoringStoredRow || !supersededIDs.isSubset(of: memoryOnlyImageIDs)
+        memoryOnlyImageIDs.subtract(supersededIDs)
+
+        if item.type == .image {
+            guard userPreferences.persistenceEnabled && (userPreferences.saveImages || replacesStoredRow) else {
+                memoryOnlyImageIDs.insert(item.id)
+                return
+            }
+        }
         guard userPreferences.persistenceEnabled else { return }
 
-        DispatchQueue.global(qos: .utility).async {
-            self.persistenceManager.saveClipboardItem(item, saveImages: self.userPreferences.saveImages)
+        self.persistenceQueue.async {
+            self.persistenceManager.saveClipboardItem(item)
 
             if !supersededIDs.isEmpty {
                 self.persistenceManager.deleteItems(withIds: supersededIDs)
             }
         }
     }
-    
-    private func performMaintenance() {
-        guard userPreferences.persistenceEnabled else { return }
-        
+
+    /// Ages out and evicts rows in the store, then drops the same rows from memory, where they would
+    /// otherwise stay until the next launch: starring one, or adding a note, would update nothing on
+    /// disk, and an evicted image would have nothing to paste.
+    func performMaintenance(completion: (() -> Void)? = nil) {
+        guard userPreferences.persistenceEnabled else {
+            completion?()
+            return
+        }
+
         DispatchQueue.global(qos: .utility).async {
-            self.persistenceManager.cleanupOldItems(olderThan: self.userPreferences.persistenceDays)
+            var removed = self.persistenceManager.cleanupOldItems(olderThan: self.userPreferences.persistenceDays)
 
             // Images age out on their own, shorter clock. Keeping a text clip costs a few hundred
             // bytes and it is often something you come back to; keeping an image costs thousands
             // of times more and it has usually been pasted once and forgotten.
-            self.persistenceManager.cleanupOldItems(
+            removed.formUnion(self.persistenceManager.cleanupOldItems(
                 olderThan: self.userPreferences.imagePersistenceDays,
                 scope: .images
-            )
+            ))
 
             // Then, if the store is still over budget, drop oldest images until it fits. This used
             // to halve the retention window once instead, which could never get under the limit:
             // it just kept history at half the age the user asked for, every hour, for ever.
             let limit = Int64(self.userPreferences.maxStorageSize) * 1024 * 1024
-            self.persistenceManager.evictImagesUntilWithin(byteLimit: limit)
+            removed.formUnion(self.persistenceManager.evictImagesUntilWithin(byteLimit: limit))
+
+            DispatchQueue.main.async {
+                // Starred while this pass was deleting it, so the star found no row to update: written
+                // back rather than dropped. An unloaded image has nothing left to write.
+                let starred = self.clipboardHistory.filter {
+                    removed.contains($0.id) && $0.isFavorite && !$0.needsImageLoad
+                }
+                let starredIDs = Set(starred.map(\.id))
+                self.clipboardHistory.removeAll { removed.contains($0.id) && !starredIDs.contains($0.id) }
+                starred.forEach { self.saveItemToPersistence($0, restoringStoredRow: true) }
+                completion?()
+            }
         }
     }
     
@@ -928,18 +973,24 @@ class ClipboardMonitor: ObservableObject {
         // Skip monitoring if we're currently pasting
         guard !isPausing else { return }
 
-        let pasteboard = NSPasteboard.general
-
         // Check if clipboard content changed
         if ClipboardCapturePause.hasUnseenClip(pasteboardChangeCount: pasteboard.changeCount, lastSeenChangeCount: changeCount) {
+            // The first read since launch finds whatever the pasteboard held while the app was not
+            // running: usually the clip captured last time, otherwise one copied in the meantime.
+            let isLaunchRead = !hasReadChangeCount
+            // The last session already captured, skipped or wrote this very clip. Reading it again
+            // would record an excluded app's clip, or one copied while capture was paused.
+            let lastSessionHandledIt = isLaunchRead
+                && pasteboard.changeCount == userPreferences.lastAdoptedPasteboardChangeCount
             logMissedWrites(pasteboardChangeCount: pasteboard.changeCount)
             adoptChangeCount(pasteboard.changeCount)
             cancelPendingCapture()
+            guard !lastSessionHandledIt else { return }
 
             // Decided before the pasteboard is read, and never queued for a retry: a skipped clip
             // is meant to leave no trace at all. `changeCount` has already moved, so a skip is
             // final rather than reconsidered on the next tick.
-            let read = captureRead(for: pasteboard)
+            let read = captureRead(isLaunchRead: isLaunchRead)
             guard read.decision == .capture else {
                 logSkippedCapture(read.decision)
                 return
@@ -947,13 +998,29 @@ class ClipboardMonitor: ObservableObject {
 
             // Get clipboard content
             if let content = getClipboardContent(sourceBundleIdentifier: read.sourceBundleIdentifier) {
-                addToHistory(content)
+                record(content, isLaunchRead: isLaunchRead)
             } else {
                 pendingChangeCount = changeCount
                 pendingSourceBundleIdentifier = read.sourceBundleIdentifier
+                pendingIsLaunchRead = isLaunchRead
                 schedulePendingCaptureRetry()
             }
+        } else if !hasReadChangeCount {
+            // A pasteboard untouched since login is still at 0, so nothing changed, but this look is the
+            // launch read all the same: the first copy must not be taken for it and skip the app check.
+            adoptChangeCount(pasteboard.changeCount)
         }
+    }
+
+    /// Adds a captured clip to the history, except that the launch read leaves the newest row alone
+    /// when it holds the same clip, formatting included: recording it again would replace that row
+    /// with a new id, a "now" time and no source, at every launch.
+    private func record(_ item: ClipboardItem, isLaunchRead: Bool) {
+        if isLaunchRead, let newest = clipboardHistory.first, newest.contentEquals(item),
+           newest.rtfData == item.rtfData, newest.htmlData == item.htmlData {
+            return
+        }
+        addToHistory(item)
     }
 
     /// What one look at the frontmost app answered: whether to record the clip, and which app to
@@ -974,8 +1041,11 @@ class ClipboardMonitor: ObservableObject {
     /// clip rather than a fact, which is the known limit stated in the Settings copy and the reason
     /// `ClipboardSource` says not to sharpen it with activation history; the concealed-type check
     /// beside it is exact, because the source app sets that marker itself.
-    private func captureRead(for pasteboard: NSPasteboard) -> CaptureRead {
-        let frontmostBundleIdentifier = ClipboardSource.storableBundleIdentifier(
+    ///
+    /// The launch read names no app: whatever is in front then (Finder at login, Terminal after an
+    /// upgrade) is not where a clip copied while MacClipboard was not running came from.
+    private func captureRead(isLaunchRead: Bool) -> CaptureRead {
+        let frontmostBundleIdentifier = isLaunchRead ? nil : ClipboardSource.storableBundleIdentifier(
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         )
 
@@ -990,11 +1060,13 @@ class ClipboardMonitor: ObservableObject {
         )
     }
 
-    /// The one place `changeCount` is assigned, so every count the app adopts (a capture, a resume,
-    /// the app's own write) is also the baseline the next tick measures its delta against.
+    /// The one place `changeCount` is assigned, so every count the app adopts (a capture, a skip, a
+    /// resume, the app's own write) is also the baseline the next tick measures its delta against,
+    /// and the next launch's.
     private func adoptChangeCount(_ count: Int) {
         changeCount = count
         hasReadChangeCount = true
+        userPreferences.lastAdoptedPasteboardChangeCount = count
     }
 
     /// Says so when a tick finds the pasteboard has been written more than once since the last read.
@@ -1037,6 +1109,7 @@ class ClipboardMonitor: ObservableObject {
     private func cancelPendingCapture() {
         pendingChangeCount = nil
         pendingSourceBundleIdentifier = nil
+        pendingIsLaunchRead = false
         pendingCaptureAttempts = 0
     }
 
@@ -1070,7 +1143,6 @@ class ClipboardMonitor: ObservableObject {
             return
         }
 
-        let pasteboard = NSPasteboard.general
         // Clipboard changed again; pending capture is obsolete.
         guard pasteboard.changeCount == expectedChangeCount, expectedChangeCount == changeCount else {
             cancelPendingCapture()
@@ -1093,7 +1165,7 @@ class ClipboardMonitor: ObservableObject {
         pendingCaptureAttempts += 1
 
         if let content = getClipboardContent(sourceBundleIdentifier: pendingSourceBundleIdentifier) {
-            addToHistory(content)
+            record(content, isLaunchRead: pendingIsLaunchRead)
             cancelPendingCapture()
             return
         }
@@ -1101,7 +1173,10 @@ class ClipboardMonitor: ObservableObject {
         schedulePendingCaptureRetry()
     }
 
+    /// A no-op until monitoring has started, so a popover opened while the history is still loading
+    /// cannot make the launch read compare against an empty list.
     func refreshClipboardNow() {
+        guard timer != nil else { return }
         checkClipboard()
     }
 
@@ -1134,7 +1209,7 @@ class ClipboardMonitor: ObservableObject {
             // Before the timer, never after: the first tick would otherwise see a change count
             // that moved while capture was off and record the clip the pause existed to keep out.
             adoptChangeCount(ClipboardCapturePause.changeCountOnResume(
-                pasteboardChangeCount: NSPasteboard.general.changeCount
+                pasteboardChangeCount: pasteboard.changeCount
             ))
             cancelPendingCapture()
             startMonitoring()
@@ -1231,10 +1306,8 @@ class ClipboardMonitor: ObservableObject {
     }
     
     /// `sourceBundleIdentifier` comes from the caller rather than from another `NSWorkspace` read:
-    /// see `captureRead(for:)`. Every item built here carries it, images and files included.
+    /// see `captureRead(isLaunchRead:)`. Every item built here carries it, images and files included.
     private func getClipboardContent(sourceBundleIdentifier: String?) -> ClipboardItem? {
-        let pasteboard = NSPasteboard.general
-
         // Check pasteboard types for sensitive indicators first (instant check)
         let hasSensitivePasteboardType = SensitiveContentDetector.hasSensitivePasteboardType(pasteboard)
 
@@ -1385,24 +1458,36 @@ class ClipboardMonitor: ObservableObject {
         return result
     }
 
-    /// Maximum number of images to keep loaded in memory
-    private static let maxLoadedImages = 15
+    /// Maximum number of images to keep loaded in memory. Also how many images a history that is
+    /// not saving them keeps at all: an image that is not on disk leaves the history rather than
+    /// being unloaded past this point, since nothing could load it back.
+    static let maxLoadedImages = 15
 
     /// Unload images beyond the first N to free memory
     private func unloadOldImages() {
         var loadedImageCount = 0
+        var dropped: Set<UUID> = []
 
         for i in 0..<clipboardHistory.count {
             if clipboardHistory[i].type == .image && clipboardHistory[i].isImageLoaded {
                 loadedImageCount += 1
 
                 // Unload images beyond the limit
-                if loadedImageCount > Self.maxLoadedImages {
+                guard loadedImageCount > Self.maxLoadedImages else { continue }
+                if !memoryOnlyImageIDs.contains(clipboardHistory[i].id) {
                     clipboardHistory[i].content = NSNull()
                     clipboardHistory[i].isImageLoaded = false
+                } else if !clipboardHistory[i].isFavorite {
+                    dropped.insert(clipboardHistory[i].id)
                 }
             }
         }
+
+        if !dropped.isEmpty {
+            clipboardHistory.removeAll { dropped.contains($0.id) }
+        }
+        // Deletes, clears and trims leave ids behind too; this runs after every capture.
+        memoryOnlyImageIDs.formIntersection(clipboardHistory.lazy.map(\.id))
     }
     
     @objc private func preferencesChanged() {
@@ -1453,7 +1538,7 @@ class ClipboardMonitor: ObservableObject {
 
             // Update persistence
             if !updatedIds.isEmpty {
-                DispatchQueue.global(qos: .utility).async {
+                self.persistenceQueue.async {
                     self.persistenceManager.applyAutoSensitiveFlag()
                 }
                 Logging.debug("🔐 Applied sensitive flag to \(updatedIds.count) auto-detected items")
@@ -1477,7 +1562,7 @@ class ClipboardMonitor: ObservableObject {
 
             // Update persistence
             if !updatedIds.isEmpty {
-                DispatchQueue.global(qos: .utility).async {
+                self.persistenceQueue.async {
                     self.persistenceManager.applyPasswordLikeFlag()
                 }
                 Logging.debug("🔑 Applied sensitive flag to \(updatedIds.count) password-like items")
@@ -1485,70 +1570,59 @@ class ClipboardMonitor: ObservableObject {
         }
     }
     
-    /// Puts `item` on the pasteboard.
+    /// Puts `item` on the pasteboard, or returns false, and then a caller must not paste. An item with
+    /// nothing left to write, such as an image whose bytes are gone, leaves the pasteboard as it was;
+    /// a write the pasteboard refuses comes after `clearContents()`, so that one leaves it empty.
     ///
     /// `asPlainText` drops the formatting a text clip was copied with, which is the ⇧⏎ action in
     /// the popover. It is a property of this paste rather than of the item: the RTF stays stored,
     /// so the same clip can be pasted with its formatting next time.
-    func copyToClipboard(_ item: ClipboardItem, asPlainText: Bool = false) {
+    @discardableResult
+    func copyToClipboard(_ item: ClipboardItem, asPlainText: Bool = false) -> Bool {
+        // Resolved before `clearContents()`, which used to run first and leave the clipboard empty.
+        guard let payload = pasteboardPayload(for: item, asPlainText: asPlainText) else {
+            Logging.info("📋 Item \(item.id) has nothing to put on the pasteboard; left it as it was")
+            return false
+        }
+
         // Pause monitoring to prevent duplicate entries
         isPausing = true
-
-        let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
 
-        switch item.type {
-        case .text:
-            if let text = item.content as? String {
-                // Every flavour the clip carries, richest first. Which one is used is the receiving
-                // app's choice, not ours: see `ClipboardRichText.flavours`.
-                let flavours = ClipboardRichText.flavours(
-                    text: text,
-                    rtfData: item.rtfData,
-                    htmlData: item.htmlData,
-                    asPlainText: asPlainText
-                )
-                for flavour in flavours {
-                    switch flavour {
-                    case .rtf(let data):
-                        pasteboard.setData(data, forType: .rtf)
-                    case .html(let data):
-                        pasteboard.setData(data, forType: .html)
-                    case .plainText(let string):
-                        pasteboard.setString(string, forType: .string)
-                    }
+        var wrote = true
+        switch payload {
+        case .text(let flavours):
+            for flavour in flavours {
+                switch flavour {
+                case .rtf(let data):
+                    pasteboard.setData(data, forType: .rtf)
+                case .html(let data):
+                    pasteboard.setData(data, forType: .html)
+                case .plainText(let string):
+                    // The content itself; a refused RTF or HTML write only costs the formatting.
+                    wrote = pasteboard.setString(string, forType: .string)
                 }
             }
-        case .image:
-            // Handle lazy-loaded images
-            if let image = item.content as? NSImage {
-                pasteboard.writeObjects([image])
-                if let associatedText = item.associatedText, !associatedText.isEmpty {
-                    pasteboard.setString(associatedText, forType: .string)
-                }
-            } else if item.needsImageLoad {
-                // Load image synchronously for copy operation
-                if let image = persistenceManager.loadImageData(for: item.id) {
-                    pasteboard.writeObjects([image])
-                    if let associatedText = item.associatedText, !associatedText.isEmpty {
-                        pasteboard.setString(associatedText, forType: .string)
-                    }
-                    // Also update the item in history
-                    if let index = clipboardHistory.firstIndex(where: { $0.id == item.id }) {
-                        clipboardHistory[index].content = image
-                        clipboardHistory[index].isImageLoaded = true
-                    }
-                }
+        case .image(let image, let associatedText):
+            wrote = pasteboard.writeObjects([image])
+            if wrote, let associatedText {
+                pasteboard.setString(associatedText, forType: .string)
             }
-        case .file:
-            if let urls = item.content as? [URL] {
-                pasteboard.writeObjects(urls as [NSURL])
-            }
+        case .files(let urls):
+            wrote = pasteboard.writeObjects(urls as [NSURL])
         }
-        
+
         // Update change count to match current state
         adoptChangeCount(pasteboard.changeCount)
-        
+
+        guard wrote else {
+            Logging.info("📋 The pasteboard refused item \(item.id)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                self.isPausing = false
+            }
+            return false
+        }
+
         // Move item to top of history
         DispatchQueue.main.async {
             if let index = self.clipboardHistory.firstIndex(where: { $0.id == item.id }) {
@@ -1560,13 +1634,50 @@ class ClipboardMonitor: ObservableObject {
         // Persist last-used time so this "most recently used at top" ordering
         // survives an app restart, not just the current session.
         let usedItemId = item.id
-        DispatchQueue.global(qos: .utility).async {
+        self.persistenceQueue.async {
             self.persistenceManager.markItemUsed(itemId: usedItemId)
         }
 
         // Resume monitoring after a short delay
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             self.isPausing = false
+        }
+        return true
+    }
+
+    private enum PasteboardPayload {
+        case text([ClipboardTextFlavour])
+        case image(NSImage, associatedText: String?)
+        case files([URL])
+    }
+
+    private func pasteboardPayload(for item: ClipboardItem, asPlainText: Bool) -> PasteboardPayload? {
+        switch item.type {
+        case .text:
+            guard let text = item.content as? String else { return nil }
+            // Every flavour the clip carries, richest first. Which one is used is the receiving
+            // app's choice, not ours: see `ClipboardRichText.flavours`.
+            return .text(ClipboardRichText.flavours(
+                text: text,
+                rtfData: item.rtfData,
+                htmlData: item.htmlData,
+                asPlainText: asPlainText
+            ))
+        case .image:
+            let associatedText = item.associatedText?.isEmpty == false ? item.associatedText : nil
+            if let image = item.content as? NSImage {
+                return image.isValid ? .image(image, associatedText: associatedText) : nil
+            }
+            guard item.needsImageLoad, let image = persistenceManager.loadImageData(for: item.id),
+                  image.isValid else { return nil }
+            if let index = clipboardHistory.firstIndex(where: { $0.id == item.id }) {
+                clipboardHistory[index].content = image
+                clipboardHistory[index].isImageLoaded = true
+            }
+            return .image(image, associatedText: associatedText)
+        case .file:
+            guard let urls = item.content as? [URL], !urls.isEmpty else { return nil }
+            return .files(urls)
         }
     }
     
@@ -1577,18 +1688,21 @@ class ClipboardMonitor: ObservableObject {
             self.clipboardHistory.removeAll { !$0.isFavorite }
         }
 
-        DispatchQueue.global(qos: .utility).async {
+        self.persistenceQueue.async {
             self.persistenceManager.clearAllData()
         }
     }
 
-    /// Clears the history on the way out, if the user asked for that.
+    /// Lets the store writes already queued finish, then clears the history on the way out, if the
+    /// user asked for that.
     ///
-    /// Synchronous, and deliberately not `clearHistory()`: that hops to a utility queue, and the
-    /// process is about to exit, so the delete would be abandoned halfway and the setting would
-    /// quietly do nothing. `PersistenceManager.performOnContext` uses `performAndWait`, so the
-    /// rows and the external image files are gone before this returns. Favorites are spared, by
-    /// the same `clearAllData` every other clear goes through.
+    /// Synchronous, and deliberately not `clearHistory()`: that is queued, and the process is about
+    /// to exit, so the delete would be abandoned halfway and the setting would quietly do nothing.
+    /// The wait comes first, cleared or not: the exit would abandon those writes too, and a star
+    /// made just before quitting has to reach the store before the clear, or it protects nothing,
+    /// while a save still queued would land after it. `PersistenceManager.performOnContext` uses
+    /// `performAndWait`, so the rows and the external image files are gone before this returns.
+    /// Favorites are spared, by the same `clearAllData` every other clear goes through.
     ///
     /// Only covers an orderly quit: Quit, the hotkey-driven relaunch after an in-place upgrade,
     /// a logout, and the SIGTERM the Homebrew cask sends, which
@@ -1596,6 +1710,8 @@ class ClipboardMonitor: ObservableObject {
     /// kills the process with the history still on disk, and the Settings copy says so.
     func clearHistoryOnQuitIfRequested() {
         dispatchPrecondition(condition: .onQueue(.main))
+        // No block on this queue waits on main, so this cannot deadlock.
+        persistenceQueue.sync {}
         guard userPreferences.clearHistoryOnQuit else { return }
 
         Logging.info("💾 Clearing saved history on quit, as requested in Settings")
@@ -1623,8 +1739,9 @@ class ClipboardMonitor: ObservableObject {
 
                 // Update persistence
                 let itemId = item.id
-                DispatchQueue.global(qos: .utility).async {
-                    _ = self.persistenceManager.toggleFavorite(itemId: itemId)
+                let isFavorite = self.clipboardHistory[index].isFavorite
+                self.persistenceQueue.async {
+                    self.persistenceManager.setFavorite(isFavorite, itemId: itemId)
                 }
             }
         }
@@ -1637,7 +1754,7 @@ class ClipboardMonitor: ObservableObject {
 
                 // Update persistence
                 let itemId = item.id
-                DispatchQueue.global(qos: .utility).async {
+                self.persistenceQueue.async {
                     self.persistenceManager.updateNote(itemId: itemId, note: note)
                 }
             }
@@ -1850,7 +1967,7 @@ class ClipboardMonitor: ObservableObject {
                 // Update persistence
                 let itemId = item.id
                 let manuallyUnsensitive = self.clipboardHistory[index].isManuallyUnsensitive
-                DispatchQueue.global(qos: .utility).async {
+                self.persistenceQueue.async {
                     _ = self.persistenceManager.toggleSensitive(itemId: itemId, isManuallyUnsensitive: manuallyUnsensitive)
                 }
             }
@@ -1863,7 +1980,7 @@ class ClipboardMonitor: ObservableObject {
         }
 
         // Also delete from persistent storage
-        DispatchQueue.global(qos: .utility).async {
+        self.persistenceQueue.async {
             self.persistenceManager.deleteItems(withIds: ids)
         }
     }

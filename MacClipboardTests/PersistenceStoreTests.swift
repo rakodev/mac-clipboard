@@ -63,7 +63,7 @@ class StoreBackedTestCase: XCTestCase {
             timestamp: Self.date(daysAgo: daysAgo),
             isFavorite: isFavorite
         )
-        persistence.saveClipboardItem(item, saveImages: true)
+        persistence.saveClipboardItem(item)
         return item
     }
 
@@ -206,7 +206,7 @@ final class FavoriteProtectionTests: StoreBackedTestCase {
         // nothing rather than on reaching the limit.
         let evicted = persistence.evictImagesUntilWithin(byteLimit: 1)
 
-        XCTAssertEqual(evicted, 1, "eviction should have taken the one image it was allowed to take")
+        XCTAssertEqual(evicted, [ordinaryImage.id], "eviction should have taken the one image it was allowed to take")
         let remaining = storedIDs()
         XCTAssertTrue(remaining.contains(favoriteImage.id), "a favorite image was evicted under storage pressure")
         XCTAssertFalse(remaining.contains(ordinaryImage.id), "a non-favorite image survived storage pressure")
@@ -220,6 +220,77 @@ final class FavoriteProtectionTests: StoreBackedTestCase {
         persistence.deleteItems(withIds: [favorite.id])
 
         XCTAssertEqual(storedIDs(), [other.id], "a favorite named directly should be deleted, and only it")
+    }
+}
+
+/// What happens to an image's bytes on disk. A screenshot large enough to matter is stored as a file
+/// of its own beside the SQLite store, and that file is the whole cost of the image.
+final class ImageStorageTests: StoreBackedTestCase {
+
+    /// Random pixels, so the PNG stays large enough to be stored as an external file. A flat colour
+    /// compresses to a few KB and stays inline, which would test nothing.
+    static func noiseImage(side: Int) -> NSImage {
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        )!
+        arc4random_buf(rep.bitmapData!, rep.bytesPerRow * side)
+        let image = NSImage(size: NSSize(width: side, height: side))
+        image.addRepresentation(rep)
+        return image
+    }
+
+    private func externalFiles() -> [String] {
+        let folder = storeDirectory.appendingPathComponent(".ClipboardData_SUPPORT/_EXTERNAL_DATA")
+        return (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+    }
+
+    func testDeletingAnImageRemovesItsFileFromDisk() throws {
+        let kept = ClipboardItem(id: UUID(), content: Self.noiseImage(side: 400), type: .image, timestamp: Date())
+        let deleted = ClipboardItem(id: UUID(), content: Self.noiseImage(side: 400), type: .image, timestamp: Date())
+        persistence.saveClipboardItem(kept)
+        persistence.saveClipboardItem(deleted)
+        XCTAssertEqual(externalFiles().count, 2, "the fixtures should each be stored as a file of their own")
+
+        persistence.deleteItems(withIds: [deleted.id])
+
+        XCTAssertEqual(externalFiles().count, 1, "deleting an image left its file on disk")
+        XCTAssertEqual(storedIDs(), [kept.id])
+    }
+
+    /// Builds before 0.2.0 wrote an image row without its bytes while "Save images to disk" was off.
+    /// Written here through a second stack, since the app no longer can.
+    func testAnImageRowWithoutItsBytesIsNotLoaded() throws {
+        try FileManager.default.createDirectory(at: storeDirectory, withIntermediateDirectories: true)
+        let legacy = NSPersistentContainer(name: "ClipboardData")
+        let description = NSPersistentStoreDescription(url: persistence.storeURL)
+        description.shouldAddStoreAsynchronously = false
+        description.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)
+        legacy.persistentStoreDescriptions = [description]
+        var loadError: Error?
+        legacy.loadPersistentStores { _, error in loadError = error }
+        XCTAssertNil(loadError)
+
+        let row = NSEntityDescription.insertNewObject(forEntityName: "PersistedClipboardItem", into: legacy.viewContext)
+        row.setValue(UUID(), forKey: "id")
+        row.setValue(Date(), forKey: "createdAt")
+        row.setValue(Date(), forKey: "updatedAt")
+        row.setValue(Int16(ClipboardContentType.image.rawValue), forKey: "contentType")
+        try legacy.viewContext.save()
+        for store in legacy.persistentStoreCoordinator.persistentStores {
+            try legacy.persistentStoreCoordinator.remove(store)
+        }
+
+        let inline = saveImage()
+        let external = ClipboardItem(id: UUID(), content: Self.noiseImage(side: 400), type: .image, timestamp: Date())
+        persistence.saveClipboardItem(external)
+
+        XCTAssertEqual(
+            storedIDs(),
+            [inline.id, external.id],
+            "a row with no image behind it was loaded, or a stored image was left out"
+        )
     }
 }
 
@@ -345,7 +416,6 @@ final class QuitTimeHistoryClearTests: StoreBackedTestCase {
         preferences.resetToDefaults()
 
         XCTAssertTrue(preferences.clearHistoryOnQuit)
-        XCTAssertTrue(preferences.persistenceEnabled, "Reset should still restore the settings it does own")
     }
 }
 
@@ -359,6 +429,7 @@ private final class RecordingPersistenceManager: PersistenceManager {
 
     private let lock = NSLock()
     private var recorded: [Call] = []
+    private var heldSave: DispatchSemaphore?
 
     var calls: [Call] {
         lock.lock()
@@ -366,8 +437,22 @@ private final class RecordingPersistenceManager: PersistenceManager {
         return recorded
     }
 
-    override func saveClipboardItem(_ item: ClipboardItem, saveImages: Bool = false) {
-        super.saveClipboardItem(item, saveImages: saveImages)
+    /// Holds the next save until `release` is signalled, standing for a write still queued when
+    /// something else runs.
+    func holdNextSave(until release: DispatchSemaphore) {
+        lock.lock()
+        heldSave = release
+        lock.unlock()
+    }
+
+    override func saveClipboardItem(_ item: ClipboardItem) {
+        lock.lock()
+        let hold = heldSave
+        heldSave = nil
+        lock.unlock()
+        hold?.wait()
+
+        super.saveClipboardItem(item)
         record(.save(item.id))
     }
 
@@ -472,6 +557,113 @@ final class ClipboardMonitorPersistenceTests: StoreBackedTestCase {
         )
         let replacement = try XCTUnwrap(stored.first { $0.id == replacementID })
         XCTAssertTrue(replacement.isFavorite, "re-copying a favorite should not cost it its star")
+    }
+
+    func testMaintenanceDropsTheRowsItDeletesFromMemoryToo() throws {
+        let aged = ClipboardItem(id: UUID(), content: "aged out", type: .text, timestamp: Self.date(daysAgo: 400))
+        let agedFavorite = ClipboardItem(
+            id: UUID(), content: "starred long ago", type: .text, timestamp: Self.date(daysAgo: 400), isFavorite: true
+        )
+        let recent = ClipboardItem(id: UUID(), content: "from yesterday", type: .text, timestamp: Self.date(daysAgo: 1))
+        [aged, agedFavorite, recent].forEach(persistence.saveClipboardItem)
+
+        let monitor = makeMonitor()
+        try waitUntil("the monitor to load the persisted history") { monitor.clipboardHistory.count == 3 }
+
+        let finished = expectation(description: "maintenance")
+        monitor.performMaintenance { finished.fulfill() }
+        wait(for: [finished], timeout: 5)
+
+        XCTAssertEqual(storedIDs(), [agedFavorite.id, recent.id])
+        XCTAssertEqual(
+            Set(monitor.clipboardHistory.map(\.id)),
+            [agedFavorite.id, recent.id],
+            "a row the store no longer holds is still in the popover, where starring it saves nothing"
+        )
+    }
+
+    /// The race the memory sync opens: a row starred after maintenance read it as unstarred and
+    /// before its ids reached memory. The star found no row on disk, so the row is written back.
+    func testMaintenanceWritesBackARowStarredWhileItWasBeingDeleted() throws {
+        let aged = ClipboardItem(
+            id: UUID(), content: "starred just now", type: .text, timestamp: Self.date(daysAgo: 400), isFavorite: true
+        )
+        persistence.saveClipboardItem(aged)
+        let monitor = makeMonitor()
+        try waitUntil("the monitor to load the persisted history") { monitor.clipboardHistory.count == 1 }
+        // Starred on screen, not yet on disk: the state the race leaves behind.
+        persistence.setFavorite(false, itemId: aged.id)
+
+        let finished = expectation(description: "maintenance")
+        monitor.performMaintenance { finished.fulfill() }
+        wait(for: [finished], timeout: 5)
+
+        XCTAssertEqual(monitor.clipboardHistory.map(\.id), [aged.id], "a starred row left the popover")
+        try waitUntil("the starred row to be written back") {
+            self.persistence.loadClipboardHistory().first { $0.id == aged.id }?.isFavorite == true
+        }
+    }
+
+    func testMaintenanceWritesBackAStarredImageEvenWithSavingImagesOff() throws {
+        let aged = ClipboardItem(
+            id: UUID(), content: Self.image(size: 16), type: .image, timestamp: Self.date(daysAgo: 400), isFavorite: true
+        )
+        persistence.saveClipboardItem(aged)
+        preferences.saveImages = false
+        let monitor = makeMonitor()
+        try waitUntil("the monitor to load the persisted history") { monitor.clipboardHistory.count == 1 }
+        XCTAssertFalse(try XCTUnwrap(monitor.clipboardHistory.first).needsImageLoad)
+        persistence.setFavorite(false, itemId: aged.id)
+
+        let finished = expectation(description: "maintenance")
+        monitor.performMaintenance { finished.fulfill() }
+        wait(for: [finished], timeout: 5)
+
+        // It was a stored row, so it is written back as one: kept in memory only, it would go at quit.
+        try waitUntil("the starred image to be written back") {
+            self.persistence.loadClipboardHistory().first { $0.id == aged.id }?.isFavorite == true
+        }
+    }
+
+    func testRapidStarTogglesReachTheStoreInTheOrderTheyWereMade() throws {
+        let item = ClipboardItem(id: UUID(), content: "starred and unstarred", type: .text, timestamp: Self.date(daysAgo: 1))
+        persistence.saveClipboardItem(item)
+        let monitor = makeMonitor()
+        try waitUntil("the monitor to load the persisted history") { monitor.clipboardHistory.count == 1 }
+
+        for _ in 0..<21 { monitor.toggleFavorite(item) }
+        // Made after every toggle, so once it is on disk they all are, if the writes keep their order.
+        monitor.updateNote(item, note: "after the toggles")
+        try waitUntil("the note to be saved") {
+            self.persistence.loadClipboardHistory().first?.note == "after the toggles"
+        }
+
+        XCTAssertEqual(monitor.clipboardHistory.first?.isFavorite, true)
+        XCTAssertEqual(persistence.loadClipboardHistory().first?.isFavorite, true, "the store disagrees with the list")
+    }
+
+    func testTheQuitClearWaitsForTheWritesAlreadyQueued() throws {
+        let starred = ClipboardItem(id: UUID(), content: "starred just before quitting", type: .text, timestamp: Self.date(daysAgo: 1))
+        persistence.saveClipboardItem(starred)
+        preferences.clearHistoryOnQuit = true
+        let monitor = makeMonitor()
+        try waitUntil("the monitor to load the persisted history") { monitor.clipboardHistory.count == 1 }
+
+        let release = DispatchSemaphore(value: 0)
+        recording.holdNextSave(until: release)
+        monitor.saveEditedText("saved just before quitting", basedOn: starred)
+        monitor.toggleFavorite(starred)
+        try waitUntil("the star to reach the list") {
+            monitor.clipboardHistory.first { $0.id == starred.id }?.isFavorite == true
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { release.signal() }
+
+        monitor.clearHistoryOnQuitIfRequested()
+
+        // The star queued behind the held save protected its row; the save landed before the clear.
+        let stored = persistence.loadClipboardHistory()
+        XCTAssertEqual(stored.map(\.id), [starred.id])
+        XCTAssertEqual(stored.first?.isFavorite, true)
     }
 
     func testClearingHistoryLeavesFavoritesInMemoryAndOnDisk() throws {

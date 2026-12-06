@@ -172,8 +172,14 @@ struct SettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
-                        Toggle("Save images to disk", isOn: $preferences.saveImages)
-                            .disabled(!preferences.persistenceEnabled)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle("Save images to disk", isOn: $preferences.saveImages)
+                                .disabled(!preferences.persistenceEnabled)
+
+                            Text("With this off, new images are kept in memory only, the newest \(ClipboardMonitor.maxLoadedImages), until MacClipboard quits. Images saved earlier stay saved.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
 
                         HStack {
                             Text("Storage:")
@@ -379,6 +385,7 @@ struct SettingsView: View {
                     preferences.resetToDefaults()
                 }
                 .buttonStyle(.borderless)
+                .help("Resets the hotkey, shortcuts, previews and appearance. What is recorded and kept, and launch at login, stay as you set them.")
 
                 Button("Done") {
                     onDismiss()
