@@ -218,6 +218,9 @@ curl -fsSL -o MacClipboard.zip "$(xmllint --xpath 'string(//enclosure/@url)' app
   "$(xmllint --xpath 'string(//enclosure/@*[local-name()="edSignature"])' appcast.xml)" && echo "signature OK"
 ```
 
+For a minute or two after a release, the feed URL can still redirect to the previous release's
+appcast (GitHub serves a cached redirect), so check which version it names before anything else.
+
 ### Signing Sparkle's helpers
 
 Sparkle ships `Autoupdate`, `Updater.app`, `Installer.xpc` and `Downloader.xpc` ad hoc signed, and

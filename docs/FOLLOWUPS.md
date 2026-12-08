@@ -228,3 +228,14 @@ Follow-ups are ideas worth revisiting later, but not committed backlog work yet.
     and the icon's right-click menu are the ways in.
   - Why later: a new shortcut is a small product decision, and the README's shortcut list would
     gain a row.
+
+- [ ] Confirm that this Mac's installed copy updated itself from 0.2.0 to 0.2.1.
+  - 0.2.1 (build 46, 2026-12-06) is the first release a copy can take through Sparkle, and the owner
+    chose to let this Mac's copy take it on its own rather than through `brew upgrade`. Its daily
+    check should find it from about 09:35 on 2026-12-07, and it installs once the popover has been
+    closed for 10 seconds with no unsaved edit. Within two minutes of publishing, the feed it reads
+    offered build 46, and the ZIP verified against that copy's own `SUPublicEDKey`.
+  - Check: `/usr/bin/log show --predicate 'subsystem == "com.macclipboard.app"' --last 2d | grep -F
+    -e '[Update]' -e '[App] Launched'` shows "Installing 0.2.1 and relaunching", then a launch of
+    0.2.1. Then replace "Still to see" in the archive's Sparkle entry with what was seen.
+  - Why later: nothing can be seen before that copy's next daily check.
