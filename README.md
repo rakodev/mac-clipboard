@@ -444,6 +444,16 @@ After a force install the app is replaced on disk, so macOS may ask you to enabl
 
 `brew upgrade` only works once the app is installed and tracked by Homebrew. If you installed manually before, run `brew install --cask macclipboard` (see above) so Homebrew adopts it; afterwards `brew upgrade --cask macclipboard` will work as expected.
 
+## More Apps
+
+**[MacStats](https://github.com/rakodev/mac-stats)** 📊 shows CPU, memory, disk and optional temperature
+and battery in the menu bar, with details a click away. Free, open source and equally lightweight, from
+the same Homebrew tap:
+
+```bash
+brew install --cask rakodev/tap/macstats
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
