@@ -1383,7 +1383,10 @@ was drawn in the requested appearance, that the preview shows the newest clip, a
 clip's text is in no text view. The clips come from `PreviewFixtures` (Debug builds only), which the
 `#Preview`s use too, in a store, defaults suite and pasteboard of their own, so the real history is
 never drawn. The README's `docs/assets/mac-clipboard.png` is `popover-light.png` with the Dev badge
-painted out (the test host is a Debug build); never a screenshot of a running copy. `ContentView` reaches `MenuBarController` only through `PopoverHost`, so a test or a
+painted out (the test host is a Debug build); never a screenshot of a running copy. Paint it with
+a tool that keeps the snapshot's `sRGB` chunk, such as PIL: an `NSBitmapImageRep` read and write
+adds a `gAMA` of 2.2, which browsers apply (GitHub then shows the image washed out) and the Read
+tool ignores. `ContentView` reaches `MenuBarController` only through `PopoverHost`, so a test or a
 preview stands in for it with `PreviewPopoverHost`, and `PermissionManager(granted:)` gives the
 banner a fixed state without polling.
 

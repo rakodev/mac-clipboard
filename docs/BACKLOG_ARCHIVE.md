@@ -16,6 +16,22 @@ Use this format for each completed item:
 
 ## Completed Tasks
 
+### 2026-12-13 - The README screenshot looked washed out on GitHub
+
+- Source: direct request from the owner: the README's preview picture looked faded on GitHub.
+- Summary: `docs/assets/mac-clipboard.png` carried a `gAMA` chunk of 2.2, the inverse of the usual
+  0.45455, which painting out the Dev badge through an `NSBitmapImageRep` read and write had added.
+  Browsers apply it and lightened everything short of pure black, so only the preview's black text
+  stayed sharp; the Read tool ignores it, so the file looked right locally. The image is now a
+  fresh `SnapshotTests` `popover-light.png` (the synthetic `PreviewFixtures`, never a running copy
+  or the real history) with the badge painted out by PIL and the snapshot's `sRGB` chunk kept. Its
+  pixels are the same as before. `SnapshotTests` needed no change: its PNGs carry `sRGB` and no
+  `gAMA`. `docs/DEVELOPMENT.md` says how to paint the badge out without adding one.
+- Verification: the new PNG's chunks are `IHDR`, `sRGB`, `pHYs` (144 dpi), `IDAT`, `IEND`; an
+  `NSBitmapImageRep` round trip of the snapshot reproduces the old file's chunks exactly (`gAMA`
+  2.19998, a 120-byte `eXIf`). Chromium, through Playwright, draws the old file washed out, as in
+  the owner's screenshot, and the new one sharp. `SnapshotTests` pass.
+
 ### 2026-12-06 - ⌘, opened an empty Settings window
 
 - Source: fixed on sight while checking Settings on the dev copy after the 0.2.0 release.
